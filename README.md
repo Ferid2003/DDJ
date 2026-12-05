@@ -74,3 +74,8 @@ cargo test -- --ignored     # real yt-dlp search and related lookup
 
 `examples/dave_spike.rs` is the voice regression check: it joins a channel, plays `spike/tone.ogg`, and
 exits 0 only if Discord's DAVE encryption handshake held for the whole track. See the file header to run it.
+
+`examples/gap.rs` checks that the next song is looked up while the current one plays. It drives the real
+player in `VOICE_CHANNEL_ID` of `GUILD_ID` and exits 0 only if the silence before a queued song and before
+an autoplay song are each at most `MAX_GAP_SECS` (default 1.5). It refuses to run while the bot is in voice
+there. Run it with `set -a; . ./.env; set +a; cargo run --release --example gap`.
