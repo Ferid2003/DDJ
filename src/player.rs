@@ -1,8 +1,27 @@
-use std::collections::VecDeque;
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Arc,
+    time::Duration,
+};
 
 use poise::ChoiceParameter;
+use serenity::{
+    all::{Cache, ChannelId, Context, GuildId, Http},
+    async_trait,
+};
+use songbird::{
+    Call, Event, EventContext, EventHandler as VoiceEventHandler, TrackEvent,
+    tracks::{PlayMode, TrackHandle},
+};
+use tokio::{
+    sync::{Mutex, mpsc, oneshot},
+    time::{Instant, sleep_until},
+};
 
-use crate::source::Track;
+use crate::source::{self, Track};
+
+const EMPTY_AFTER_JOIN: Duration = Duration::from_secs(60);
+const EMPTY_AFTER_LEAVE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, ChoiceParameter)]
 pub enum Repeat {
@@ -97,6 +116,243 @@ impl Queue {
             s += &format!("\n...and {} more", self.upcoming.len() - 10);
         }
         s
+    }
+}
+
+pub enum Cmd {
+    Enqueue(Track, oneshot::Sender<Enqueued>),
+    Skip,
+    Stop,
+    Queue(oneshot::Sender<String>),
+    NowPlaying(oneshot::Sender<Option<Track>>),
+    Repeat(Repeat),
+    Autoplay(bool),
+    /// From songbird; ignored unless `handle` is the track playing now.
+    TrackEnded { handle: TrackHandle, failed: bool },
+    /// Autoplay lookup result; ignored unless `epoch` is still current.
+    Related { epoch: u64, track: Option<Track> },
+    /// Humans in the bot's voice channel.
+    Occupancy(usize),
+}
+
+#[derive(Clone)]
+pub struct PlayerHandle(mpsc::Sender<Cmd>);
+
+impl PlayerHandle {
+    pub async fn send(&self, cmd: Cmd) {
+        let _ = self.0.send(cmd).await;
+    }
+
+    /// `None` when the player stopped before answering.
+    pub async fn ask<T>(&self, cmd: impl FnOnce(oneshot::Sender<T>) -> Cmd) -> Option<T> {
+        let (tx, rx) = oneshot::channel();
+        self.0.send(cmd(tx)).await.ok()?;
+        rx.await.ok()
+    }
+}
+
+/// One player per guild.
+#[derive(Clone, Default)]
+pub struct Players(Arc<Mutex<HashMap<GuildId, PlayerHandle>>>);
+
+impl Players {
+    pub async fn get(&self, guild: GuildId) -> Option<PlayerHandle> {
+        self.0.lock().await.get(&guild).cloned()
+    }
+
+    /// Joins `voice` and starts a player, or returns the guild's running one.
+    /// `Err` is a message for the user.
+    pub async fn get_or_spawn(
+        &self,
+        ctx: &Context,
+        guild: GuildId,
+        voice: ChannelId,
+        text: ChannelId,
+    ) -> Result<PlayerHandle, String> {
+        let songbird = songbird::get(ctx).await.expect("songbird registered");
+        // ponytail: one lock across the join serialises /play for every guild; per-guild locks if that ever matters.
+        let mut players = self.0.lock().await;
+        if let Some(p) = players.get(&guild) {
+            let here = match songbird.get(guild) {
+                Some(call) => call.lock().await.current_channel(),
+                None => None,
+            };
+            return match here {
+                Some(c) if c == voice.into() => Ok(p.clone()),
+                Some(c) => Err(format!("I'm already playing in <#{}>.", c.0)),
+                None => Err("I'm leaving the call, try again in a moment.".into()),
+            };
+        }
+        let call = match songbird.join(guild, voice).await {
+            Ok(call) => call,
+            Err(e) => {
+                let _ = songbird.remove(guild).await;
+                return Err(format!("Could not join <#{voice}>: {e}"));
+            },
+        };
+
+        let (tx, rx) = mpsc::channel(32);
+        let handle = PlayerHandle(tx.clone());
+        let actor = Actor { queue: Queue::default(), call, playing: None, epoch: 0, text, http: ctx.http.clone(), tx };
+        let humans = humans_in(&ctx.cache, guild, voice);
+        let (registry, me) = (self.clone(), handle.clone());
+        tokio::spawn(async move {
+            actor.run(rx, humans).await;
+            // Leave before deregistering, so a new /play cannot join a call this is still tearing down.
+            if let Err(e) = songbird.remove(guild).await {
+                tracing::debug!("leave {guild}: {e}");
+            }
+            registry.0.lock().await.retain(|_, p| !p.0.same_channel(&me.0));
+            tracing::info!("player for {guild} stopped");
+        });
+        players.insert(guild, handle.clone());
+        Ok(handle)
+    }
+}
+
+/// Non-bot users in `channel`; a member missing from the cache counts as human.
+pub fn humans_in(cache: &Cache, guild: GuildId, channel: ChannelId) -> usize {
+    let Some(g) = cache.guild(guild) else { return 0 };
+    g.voice_states
+        .values()
+        .filter(|v| v.channel_id == Some(channel))
+        .filter(|v| !v.member.as_ref().or(g.members.get(&v.user_id)).is_some_and(|m| m.user.bot))
+        .count()
+}
+
+struct Actor {
+    queue: Queue,
+    call: Arc<Mutex<Call>>,
+    playing: Option<TrackHandle>,
+    /// Bumped on every playback change, so a stale autoplay lookup is dropped.
+    epoch: u64,
+    text: ChannelId,
+    http: Arc<Http>,
+    tx: mpsc::Sender<Cmd>,
+}
+
+impl Actor {
+    async fn run(mut self, mut rx: mpsc::Receiver<Cmd>, humans: usize) {
+        let mut leave_at = (humans == 0).then(|| Instant::now() + EMPTY_AFTER_JOIN);
+        loop {
+            let empty_timer = async {
+                match leave_at {
+                    Some(at) => sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            let cmd = tokio::select! {
+                cmd = rx.recv() => cmd,
+                () = empty_timer => {
+                    self.say("Everyone left the call, leaving.").await;
+                    break;
+                },
+            };
+            match cmd {
+                None | Some(Cmd::Stop) => break,
+                Some(Cmd::Enqueue(track, reply)) => {
+                    let enqueued = self.queue.enqueue(track.clone());
+                    if enqueued == Enqueued::Playing {
+                        self.play(&track).await;
+                    }
+                    let _ = reply.send(enqueued);
+                },
+                Some(Cmd::Skip) =>
+                    if self.queue.current().is_some() {
+                        let next = self.queue.advance(End::Skipped);
+                        self.go(next).await;
+                    },
+                Some(Cmd::Queue(reply)) => drop(reply.send(self.queue.view())),
+                Some(Cmd::NowPlaying(reply)) => drop(reply.send(self.queue.current().cloned())),
+                Some(Cmd::Repeat(r)) => self.queue.repeat = r,
+                Some(Cmd::Autoplay(on)) => self.queue.autoplay = on,
+                Some(Cmd::TrackEnded { handle, failed }) => {
+                    if self.playing.as_ref().is_none_or(|p| p.uuid() != handle.uuid()) {
+                        continue;
+                    }
+                    self.playing = None;
+                    if failed && let Some(t) = self.queue.current() {
+                        let msg = format!("Could not play **{}**, skipping.", t.title);
+                        self.say(&msg).await;
+                    }
+                    let next = self.queue.advance(if failed { End::Failed } else { End::Finished });
+                    self.go(next).await;
+                },
+                Some(Cmd::Related { epoch, track }) if epoch == self.epoch => match track {
+                    Some(t) => {
+                        self.queue.enqueue(t.clone());
+                        self.play(&t).await;
+                        self.say(&format!("Autoplay: **{}**", t.title)).await;
+                    },
+                    None => self.say("Queue finished, found nothing related to autoplay.").await,
+                },
+                Some(Cmd::Related { .. }) => {},
+                Some(Cmd::Occupancy(0)) => {
+                    leave_at.get_or_insert_with(|| Instant::now() + EMPTY_AFTER_LEAVE);
+                },
+                Some(Cmd::Occupancy(_)) => leave_at = None,
+            }
+        }
+        self.stop();
+    }
+
+    async fn go(&mut self, next: Next) {
+        match next {
+            Next::Play(t) => {
+                self.play(&t).await;
+                self.say(&format!("Now playing: **{}**", t.title)).await;
+            },
+            Next::FetchRelated(id) => {
+                self.stop();
+                let (epoch, tx) = (self.epoch, self.tx.clone());
+                tokio::spawn(async move {
+                    let track = source::related(&id).await;
+                    let _ = tx.send(Cmd::Related { epoch, track }).await;
+                });
+            },
+            Next::Idle => {
+                self.stop();
+                self.say("Queue finished.").await;
+            },
+        }
+    }
+
+    async fn play(&mut self, track: &Track) {
+        self.stop();
+        let handle = self.call.lock().await.play_input(source::input(track));
+        for ev in [TrackEvent::End, TrackEvent::Error] {
+            let _ = handle.add_event(Event::Track(ev), Ended(self.tx.clone()));
+        }
+        self.playing = Some(handle);
+    }
+
+    fn stop(&mut self) {
+        self.epoch += 1;
+        if let Some(h) = self.playing.take() {
+            let _ = h.stop();
+        }
+    }
+
+    async fn say(&self, msg: &str) {
+        if let Err(e) = self.text.say(&self.http, msg).await {
+            tracing::warn!("announce in {}: {e}", self.text);
+        }
+    }
+}
+
+/// Forwards a track's end or error to its actor.
+struct Ended(mpsc::Sender<Cmd>);
+
+#[async_trait]
+impl VoiceEventHandler for Ended {
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        if let EventContext::Track(tracks) = ctx {
+            for (state, handle) in *tracks {
+                let failed = matches!(state.playing, PlayMode::Errored(_));
+                let _ = self.0.send(Cmd::TrackEnded { handle: (*handle).clone(), failed }).await;
+            }
+        }
+        None
     }
 }
 
