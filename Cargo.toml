@@ -1,0 +1,21 @@
+[package]
+name = "ddj"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serenity = { version = "0.12", default-features = false, features = ["client", "gateway", "cache", "model", "rustls_backend", "voice"] }
+songbird = "=0.6.1"
+symphonia = { version = "0.5", features = ["ogg", "mkv", "isomp4", "aac"] }
+reqwest = "0.12"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "signal"] }
+
+[dev-dependencies]
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+opt-level = 3
