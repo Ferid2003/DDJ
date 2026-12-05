@@ -1,0 +1,22 @@
+name: image
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  arm64:
+    # ponytail: arm64 only, for the Raspberry Pi; add an amd64 job and a manifest when an x86 host should pull too.
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - run: |
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          docker build --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" -t "$image:latest" .
+          docker push "$image:latest"

@@ -39,8 +39,20 @@ docker build -t ddj .
 docker run -d --name ddj --restart unless-stopped --env-file .env --memory 256m --cpus 0.5 ddj
 ```
 
-On a Raspberry Pi (64-bit OS only), build with `docker build --build-arg JOBS=2 -t ddj .`. A build on all
-cores can run out of RAM or overload the power supply and reset the Pi.
+### Raspberry Pi
+
+Don't build on the Pi: compiling the bot can exhaust its RAM or power supply and reset it. Every push to
+`main` builds an arm64 image on GitHub. On the Pi (64-bit OS only), log in once with a token that has the
+`read:packages` scope, then pull and run it:
+
+```sh
+docker login ghcr.io -u <github-user>
+docker pull ghcr.io/ferid2003/ddj:latest
+docker run -d --name ddj --restart unless-stopped --env-file .env --memory 256m --cpus 0.5 ghcr.io/ferid2003/ddj:latest
+```
+
+To update, `docker pull` again, then remove and rerun the container. If you must build on a Pi, cap the
+parallel jobs with `docker build --build-arg JOBS=1 -t ddj .`.
 
 YouTube changes often break old yt-dlp releases. Update it in the running container with
 `docker exec ddj yt-dlp -U`, or rebuild the image to get the latest release.
