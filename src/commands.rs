@@ -1,0 +1,119 @@
+use crate::{
+    player::{Cmd, Enqueued, PlayerHandle, Players, Repeat},
+    source,
+};
+use poise::ChoiceParameter;
+
+#[derive(Default)]
+pub struct Data {
+    pub players: Players,
+}
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+type Ctx<'a> = poise::Context<'a, Data, Error>;
+
+pub fn all() -> Vec<poise::Command<Data, Error>> {
+    vec![play(), skip(), queue(), np(), repeat(), autoplay(), stop()]
+}
+
+/// Play a song by search terms or URL, or add it to the queue
+#[poise::command(slash_command, guild_only)]
+async fn play(ctx: Ctx<'_>, #[description = "Search terms or a URL"] query: String) -> Result<(), Error> {
+    let guild = ctx.guild_id().ok_or("guild only")?;
+    let author = ctx.author().id;
+    let voice = ctx.guild().and_then(|g| g.voice_states.get(&author).and_then(|v| v.channel_id));
+    let Some(voice) = voice else {
+        ctx.say("Join a voice channel first.").await?;
+        return Ok(());
+    };
+    ctx.defer().await?;
+    let Some(track) = source::resolve(&query).await else {
+        ctx.say(format!("Nothing found for: {query}")).await?;
+        return Ok(());
+    };
+    let player = match ctx.data().players.get_or_spawn(ctx.serenity_context(), guild, voice, ctx.channel_id()).await {
+        Ok(p) => p,
+        Err(msg) => {
+            ctx.say(msg).await?;
+            return Ok(());
+        },
+    };
+    let reply = match player.ask(|tx| Cmd::Enqueue(track.clone(), tx)).await {
+        Some(Enqueued::Playing) => format!("Now playing: **{}**", track.title),
+        Some(Enqueued::Queued(n)) => format!("Queued #{n}: **{}**", track.title),
+        None => "The player just stopped, try again.".into(),
+    };
+    ctx.say(reply).await?;
+    Ok(())
+}
+
+/// Skip the current song
+#[poise::command(slash_command, guild_only)]
+async fn skip(ctx: Ctx<'_>) -> Result<(), Error> {
+    if let Some(p) = player(ctx).await? {
+        p.send(Cmd::Skip).await;
+        ctx.say("Skipped.").await?;
+    }
+    Ok(())
+}
+
+/// Show the queue
+#[poise::command(slash_command, guild_only)]
+async fn queue(ctx: Ctx<'_>) -> Result<(), Error> {
+    if let Some(p) = player(ctx).await? {
+        ctx.say(p.ask(Cmd::Queue).await.unwrap_or_else(|| "Nothing playing.".into())).await?;
+    }
+    Ok(())
+}
+
+/// Show the song playing now
+#[poise::command(slash_command, guild_only)]
+async fn np(ctx: Ctx<'_>) -> Result<(), Error> {
+    if let Some(p) = player(ctx).await? {
+        let reply = match p.ask(Cmd::NowPlaying).await.flatten() {
+            Some(t) => format!("Now playing: **{}**\n<{}>", t.title, t.url),
+            None => "Nothing playing.".into(),
+        };
+        ctx.say(reply).await?;
+    }
+    Ok(())
+}
+
+/// Repeat nothing, the current song, or the whole queue
+#[poise::command(slash_command, guild_only)]
+async fn repeat(ctx: Ctx<'_>, mode: Repeat) -> Result<(), Error> {
+    if let Some(p) = player(ctx).await? {
+        p.send(Cmd::Repeat(mode)).await;
+        ctx.say(format!("Repeat: {}", mode.name())).await?;
+    }
+    Ok(())
+}
+
+/// Play a related song when the queue runs out
+#[poise::command(slash_command, guild_only)]
+async fn autoplay(ctx: Ctx<'_>, on: bool) -> Result<(), Error> {
+    if let Some(p) = player(ctx).await? {
+        p.send(Cmd::Autoplay(on)).await;
+        ctx.say(format!("Autoplay: {}", if on { "on" } else { "off" })).await?;
+    }
+    Ok(())
+}
+
+/// Stop, clear the queue and leave the voice channel
+#[poise::command(slash_command, guild_only)]
+async fn stop(ctx: Ctx<'_>) -> Result<(), Error> {
+    if let Some(p) = player(ctx).await? {
+        p.send(Cmd::Stop).await;
+        ctx.say("Stopped.").await?;
+    }
+    Ok(())
+}
+
+/// The guild's player, after replying "Nothing playing." when there is none.
+async fn player(ctx: Ctx<'_>) -> Result<Option<PlayerHandle>, Error> {
+    let p = ctx.data().players.get(ctx.guild_id().ok_or("guild only")?).await;
+    if p.is_none() {
+        ctx.say("Nothing playing.").await?;
+    }
+    Ok(p)
+}
