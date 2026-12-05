@@ -1,16 +1,11 @@
-mod commands;
-mod player;
-mod source;
-
+use ddj::{
+    commands::{self, Data, Error},
+    player::{Cmd, humans_in},
+};
 use poise::serenity_prelude::{self as serenity, FullEvent, GatewayIntents};
 use songbird::SerenityInit;
 use tokio::signal::unix::{SignalKind, signal};
 use tracing_subscriber::EnvFilter;
-
-use crate::{
-    commands::{Data, Error},
-    player::{Cmd, humans_in},
-};
 
 #[tokio::main]
 async fn main() {
