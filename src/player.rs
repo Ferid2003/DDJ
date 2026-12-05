@@ -15,10 +15,11 @@ use songbird::{
 };
 use tokio::{
     sync::{Mutex, mpsc, oneshot},
+    task::JoinHandle,
     time::{Instant, sleep_until},
 };
 
-use crate::source::{self, Track};
+use crate::source::{self, Resolved, Track};
 
 const EMPTY_AFTER_JOIN: Duration = Duration::from_secs(60);
 const EMPTY_AFTER_LEAVE: Duration = Duration::from_secs(10);
@@ -43,7 +44,7 @@ pub enum End {
     Failed,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Next {
     Play(Track),
     /// The queue ran dry with autoplay on: look up a track related to this video id.
@@ -58,7 +59,7 @@ pub enum Enqueued {
 }
 
 /// The queue as a pure state machine: no I/O, the actor carries out each `Next`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Queue {
     current: Option<Track>,
     upcoming: VecDeque<Track>,
@@ -100,6 +101,11 @@ impl Queue {
             None if self.autoplay => Next::FetchRelated(done.id),
             None => Next::Idle,
         }
+    }
+
+    /// What comes next if the current track finishes on its own.
+    pub fn peek(&self) -> Next {
+        self.clone().advance(End::Finished)
     }
 
     pub fn view(&self) -> String {
@@ -193,7 +199,16 @@ impl Players {
 
         let (tx, rx) = mpsc::channel(32);
         let handle = PlayerHandle(tx.clone());
-        let actor = Actor { queue: Queue::default(), call, playing: None, epoch: 0, text, http: ctx.http.clone(), tx };
+        let actor = Actor {
+            queue: Queue::default(),
+            call,
+            playing: None,
+            ahead: None,
+            epoch: 0,
+            text,
+            http: ctx.http.clone(),
+            tx,
+        };
         let humans = humans_in(&ctx.cache, guild, voice);
         let (registry, me) = (self.clone(), handle.clone());
         tokio::spawn(async move {
@@ -220,10 +235,23 @@ pub fn humans_in(cache: &Cache, guild: GuildId, channel: ChannelId) -> usize {
         .count()
 }
 
+/// The lookup for what comes next, started while the current track plays.
+struct Ahead {
+    next: Next,
+    task: JoinHandle<Option<(Track, Resolved)>>,
+}
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 struct Actor {
     queue: Queue,
     call: Arc<Mutex<Call>>,
     playing: Option<TrackHandle>,
+    ahead: Option<Ahead>,
     /// Bumped on every playback change, so a stale autoplay lookup is dropped.
     epoch: u64,
     text: ChannelId,
@@ -235,6 +263,7 @@ impl Actor {
     async fn run(mut self, mut rx: mpsc::Receiver<Cmd>, humans: usize) {
         let mut leave_at = (humans == 0).then(|| Instant::now() + EMPTY_AFTER_JOIN);
         loop {
+            self.look_ahead();
             let empty_timer = async {
                 match leave_at {
                     Some(at) => sleep_until(at).await,
@@ -253,7 +282,7 @@ impl Actor {
                 Some(Cmd::Enqueue(track, reply)) => {
                     let enqueued = self.queue.enqueue(track.clone());
                     if enqueued == Enqueued::Playing {
-                        self.play(&track).await;
+                        self.play(&track, None).await;
                     }
                     let _ = reply.send(enqueued);
                 },
@@ -279,11 +308,7 @@ impl Actor {
                     self.go(next).await;
                 },
                 Some(Cmd::Related { epoch, track }) if epoch == self.epoch => match track {
-                    Some(t) => {
-                        self.queue.enqueue(t.clone());
-                        self.play(&t).await;
-                        self.say(&format!("Autoplay: **{}**", t.title)).await;
-                    },
+                    Some(t) => self.autoplay(t, None).await,
                     None => self.say("Queue finished, found nothing related to autoplay.").await,
                 },
                 Some(Cmd::Related { .. }) => {},
@@ -296,13 +321,42 @@ impl Actor {
         self.stop();
     }
 
+    /// Starts looking up what comes next, unless that lookup already runs.
+    fn look_ahead(&mut self) {
+        let next = self.queue.peek();
+        if self.ahead.as_ref().is_some_and(|a| a.next == next) {
+            return;
+        }
+        let task = match next.clone() {
+            Next::Play(t) => Some(tokio::spawn(async move {
+                let r = source::lookup(&t).await?;
+                Some((t, r))
+            })),
+            Next::FetchRelated(id) => Some(tokio::spawn(async move {
+                let t = source::related(&id).await?;
+                let r = source::lookup(&t).await?;
+                Some((t, r))
+            })),
+            Next::Idle => None,
+        };
+        self.ahead = task.map(|task| Ahead { next, task });
+    }
+
+    /// The lookup for `next` if it has finished. Never waits on yt-dlp: an unfinished one is left to `look_ahead`.
+    async fn take_ahead(&mut self, next: &Next) -> Option<(Track, Resolved)> {
+        let mut ahead = self.ahead.take_if(|a| a.next == *next && a.task.is_finished())?;
+        (&mut ahead.task).await.ok().flatten()
+    }
+
     async fn go(&mut self, next: Next) {
-        match next {
-            Next::Play(t) => {
-                self.play(&t).await;
+        let ready = self.take_ahead(&next).await;
+        match (next, ready) {
+            (Next::Play(t), ready) => {
+                self.play(&t, ready.map(|(_, r)| r)).await;
                 self.say(&format!("Now playing: **{}**", t.title)).await;
             },
-            Next::FetchRelated(id) => {
+            (Next::FetchRelated(_), Some((t, r))) => self.autoplay(t, Some(r)).await,
+            (Next::FetchRelated(id), None) => {
                 self.stop();
                 let (epoch, tx) = (self.epoch, self.tx.clone());
                 tokio::spawn(async move {
@@ -310,16 +364,22 @@ impl Actor {
                     let _ = tx.send(Cmd::Related { epoch, track }).await;
                 });
             },
-            Next::Idle => {
+            (Next::Idle, _) => {
                 self.stop();
                 self.say("Queue finished.").await;
             },
         }
     }
 
-    async fn play(&mut self, track: &Track) {
+    async fn autoplay(&mut self, track: Track, resolved: Option<Resolved>) {
+        self.queue.enqueue(track.clone());
+        self.play(&track, resolved).await;
+        self.say(&format!("Autoplay: **{}**", track.title)).await;
+    }
+
+    async fn play(&mut self, track: &Track, resolved: Option<Resolved>) {
         self.stop();
-        let handle = self.call.lock().await.play_input(source::input(track));
+        let handle = self.call.lock().await.play_input(source::input(track, resolved));
         for ev in [TrackEvent::End, TrackEvent::Error] {
             let _ = handle.add_event(Event::Track(ev), Ended(self.tx.clone()));
         }
@@ -425,6 +485,19 @@ mod tests {
         // The related track arrives through the normal enqueue path.
         assert_eq!(q.enqueue(t("r")), Enqueued::Playing);
         assert_eq!(q.current(), Some(&t("r")));
+    }
+
+    #[test]
+    fn peek_shows_what_plays_after_the_current_track_finishes() {
+        let mut q = queue(Repeat::Off, false, &["a", "b"]);
+        assert_eq!(q.peek(), Next::Play(t("b")));
+        assert_eq!(q.current(), Some(&t("a")));
+        assert_eq!(q.advance(End::Finished), Next::Play(t("b")));
+        assert_eq!(queue(Repeat::One, false, &["a", "b"]).peek(), Next::Play(t("a")));
+        assert_eq!(queue(Repeat::All, false, &["a"]).peek(), Next::Play(t("a")));
+        assert_eq!(queue(Repeat::Off, true, &["a"]).peek(), Next::FetchRelated("a".into()));
+        assert_eq!(queue(Repeat::Off, false, &["a"]).peek(), Next::Idle);
+        assert_eq!(Queue::default().peek(), Next::Idle);
     }
 
     #[test]
