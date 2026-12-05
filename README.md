@@ -39,6 +39,9 @@ docker build -t ddj .
 docker run -d --name ddj --restart unless-stopped --env-file .env --memory 256m --cpus 0.5 ddj
 ```
 
+On a Raspberry Pi (64-bit OS only), build with `docker build --build-arg JOBS=2 -t ddj .`. A build on all
+cores can run out of RAM or overload the power supply and reset the Pi.
+
 YouTube changes often break old yt-dlp releases. Update it in the running container with
 `docker exec ddj yt-dlp -U`, or rebuild the image to get the latest release.
 
