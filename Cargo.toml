@@ -7,12 +7,12 @@ edition = "2024"
 serenity = { version = "0.12", default-features = false, features = ["client", "gateway", "cache", "model", "rustls_backend", "voice"] }
 songbird = "=0.6.1"
 symphonia = { version = "0.5", features = ["ogg", "mkv", "isomp4", "aac"] }
-reqwest = "0.12"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "signal"] }
-
-[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+poise = { version = "0.7", default-features = false, features = ["cache"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "process", "time", "sync", "signal"] }
 
 [profile.release]
 lto = true
