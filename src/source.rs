@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     hash::{BuildHasher, Hasher, RandomState},
+    process::Stdio,
     sync::{LazyLock, Mutex},
     time::Duration,
 };
@@ -10,7 +11,10 @@ use serenity::async_trait;
 use songbird::input::{
     AudioStream, AudioStreamError, Compose, Input, YoutubeDl, core::io::MediaSource, metadata::YoutubeDlOutput,
 };
-use tokio::process::Command;
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+};
 
 use crate::player::Autoplay;
 
@@ -303,36 +307,79 @@ impl Compose for Resolved {
     }
 }
 
+/// What the first `/play` plays, looked up for playing: a URL's video in one yt-dlp run, or `resolve`'s pick of a
+/// search and then its lookup, so the first song is the record too.
+pub async fn fetch(query: &str) -> Option<(Track, Resolved)> {
+    if query.starts_with("https://") || query.starts_with("http://") {
+        return video(query).await;
+    }
+    let t = resolve(query).await?;
+    let (_, r) = video(&t.url).await?;
+    Some((t, r))
+}
+
 /// Runs the yt-dlp lookup songbird would otherwise run when the track starts.
 // ponytail: YouTube stream URLs expire after about 6 h, so a lookup made before a longer track would fail to play.
-pub async fn lookup(track: &Track) -> Option<Resolved> {
-    let mut ytdl = YoutubeDl::new(HTTP.clone(), track.url.clone());
-    let out = ytdl.query(1).await.inspect_err(|e| tracing::warn!("yt-dlp {}: {e}", track.url)).ok()?;
-    Some(Resolved { ytdl, out: out.into_iter().next()? })
+pub async fn lookup(t: &Track) -> Option<Resolved> {
+    Some(video(&t.url).await?.1)
+}
+
+/// A URL's video (a playlist's first), with the stream songbird's own lookup would pick.
+async fn video(url: &str) -> Option<(Track, Resolved)> {
+    let j = ytdlp(&["--no-playlist", "--playlist-items", "1", "-f", "ba[abr>0][vcodec=none]/best", url]).await?;
+    let e = match j["entries"].as_array() {
+        Some(entries) => entries.first()?,
+        None => &j,
+    };
+    let out: YoutubeDlOutput =
+        serde_json::from_value(e.clone()).inspect_err(|err| tracing::warn!("yt-dlp {url}: {err}")).ok()?;
+    let track = track(e)?;
+    Some((track.clone(), Resolved { ytdl: YoutubeDl::new(HTTP.clone(), track.url), out }))
 }
 
 /// Plays `resolved` when the lookup already ran, else looks the track up when it starts.
 pub fn input(track: &Track, resolved: Option<Resolved>) -> Input {
     match resolved {
         Some(r) => Input::Lazy(Box::new(r)),
-        None => YoutubeDl::new(HTTP.clone(), track.url.clone()).into(),
+        None => YoutubeDl::new(HTTP.clone(), track.url.clone()).user_args(EXTRACTOR_ARGS.map(String::from).to_vec()).into(),
     }
 }
 
+/// Skips the work a lookup does that playing never uses: the HLS manifest; the `tv_samsung` client newer
+/// yt-dlp adds by default, whose stream URLs need a deno JS challenge solve (about 2 s); and the YouTube
+/// home page a search downloads first (about 1 s), which the search request does not need.
+// ponytail: if YouTube ever serves audio only to tv_samsung, lookups fail; drop `-tv_samsung` then.
+const EXTRACTOR_ARGS: [&str; 4] = [
+    "--extractor-args",
+    "youtube:skip=hls;player_client=default,-tv_samsung",
+    "--extractor-args",
+    "youtubetab:skip=webpage",
+];
+
 async fn ytdlp(args: &[&str]) -> Option<Value> {
-    let out = Command::new("yt-dlp")
+    let mut child = Command::new("yt-dlp")
         .args(["-J", "--no-warnings"])
+        .args(EXTRACTOR_ARGS)
         .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .output()
-        .await
+        .spawn()
         .inspect_err(|e| tracing::error!("yt-dlp: {e}"))
         .ok()?;
-    if !out.status.success() {
+    // `-J` prints one line, then yt-dlp spends about 0.15 s exiting: use the line without waiting for that.
+    // On failure the line is `null` (or nothing; `{"entries":[null]}` for a playlist), and stderr says why.
+    let mut line = String::new();
+    BufReader::new(child.stdout.take()?).read_line(&mut line).await.ok()?;
+    let j: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+    if j.is_null() || j["entries"].as_array().is_some_and(|e| e.iter().any(Value::is_null)) {
+        let out = child.wait_with_output().await.ok()?;
         tracing::warn!("yt-dlp {args:?}: {}", String::from_utf8_lossy(&out.stderr).trim());
         return None;
     }
-    serde_json::from_slice(&out.stdout).ok()
+    // Not killed: the single-file yt-dlp build cleans up its unpacked copy as it exits.
+    tokio::spawn(async move { child.wait().await });
+    Some(j)
 }
 
 /// The song-length entries (1 to 12 minutes) of a playlist or search, so no long mix or live stream.

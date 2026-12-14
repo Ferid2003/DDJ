@@ -148,7 +148,7 @@ async fn main() {
     }
     player.send(Cmd::Autoplay(Autoplay::Random)).await;
     for _ in 0..2 {
-        player.ask(|reply| Cmd::Enqueue(track.clone(), reply)).await;
+        player.ask(|reply| Cmd::Enqueue(track.clone(), None, reply)).await;
     }
 
     let outcome = timeout_at(deadline, measure(&mut events, start))
