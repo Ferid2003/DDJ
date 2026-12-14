@@ -68,10 +68,15 @@ cargo run --release
 ## Tests
 
 ```sh
-cargo test                  # queue state machine
+cargo test                  # queue state machine, autoplay artist and repeat filters
 cargo test -- --ignored     # real yt-dlp search and one autoplay pick per mode
-cargo run --example autoplay_walk [STEPS]   # real autoplay chains, exits 1 on a repeated video
+cargo run --release --example autoplay_walk [artist|genre|random|all] [STEPS]
 ```
+
+`examples/autoplay_walk.rs` walks 10 autoplay picks (or `STEPS`) from four seed songs in each mode with real
+yt-dlp, YouTube and Deezer, no Discord needed. It exits 0 only if no chain repeats a video or song, every
+artist pick is by the seed's artist, every genre pick has the seed's Deezer genre, and every random chain has
+at least 8 different artists. `.claude/skills/verify-autoplay/` explains how to run and read it.
 
 `examples/dave_spike.rs` is the voice regression check: it joins a channel, plays `spike/tone.ogg`, and
 exits 0 only if Discord's DAVE encryption handshake held for the whole track. See the file header to run it.
