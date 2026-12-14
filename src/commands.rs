@@ -1,5 +1,5 @@
 use crate::{
-    player::{Cmd, Enqueued, PlayerHandle, Players, Repeat},
+    player::{Autoplay, Cmd, Enqueued, PlayerHandle, Players, Repeat},
     source,
 };
 use poise::ChoiceParameter;
@@ -89,12 +89,12 @@ async fn repeat(ctx: Ctx<'_>, mode: Repeat) -> Result<(), Error> {
     Ok(())
 }
 
-/// Play a related song when the queue runs out
+/// When the queue runs out, play songs by the same artist, of the same genre, or at random
 #[poise::command(slash_command, guild_only)]
-async fn autoplay(ctx: Ctx<'_>, on: bool) -> Result<(), Error> {
+async fn autoplay(ctx: Ctx<'_>, mode: Autoplay) -> Result<(), Error> {
     if let Some(p) = player(ctx).await? {
-        p.send(Cmd::Autoplay(on)).await;
-        ctx.say(format!("Autoplay: {}", if on { "on" } else { "off" })).await?;
+        p.send(Cmd::Autoplay(mode)).await;
+        ctx.say(format!("Autoplay: {}", mode.name())).await?;
     }
     Ok(())
 }

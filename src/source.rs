@@ -1,4 +1,8 @@
-use std::{collections::HashSet, sync::LazyLock};
+use std::{
+    collections::{HashMap, HashSet},
+    hash::{BuildHasher, Hasher, RandomState},
+    sync::{LazyLock, Mutex},
+};
 
 use serde_json::Value;
 use serenity::async_trait;
@@ -7,11 +11,15 @@ use songbird::input::{
 };
 use tokio::process::Command;
 
+use crate::player::Autoplay;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Track {
     pub title: String,
     pub url: String,
     pub id: String,
+    /// Who the title or channel credits, as written: "Billie Eilish, Khalid".
+    pub artist: String,
 }
 
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
@@ -31,40 +39,129 @@ pub async fn resolve(query: &str) -> Option<Track> {
     }
 }
 
-/// The first song in the last played track's YouTube Mix that `played` has not had yet, for autoplay.
-pub async fn related(played: &[Track]) -> Option<Track> {
-    let id = &played.last()?.id;
-    let mix = format!("https://www.youtube.com/watch?v={id}&list=RD{id}");
+/// A song for autoplay to play after `played`, never one of them. `played` must end with the song that just ended.
+/// - Artist: by the last song's artist, from its YouTube Mix, else from a search for the artist.
+/// - Genre: with the last song's Deezer genre, from the Mix of the last song, else of the two before it.
+/// - Random: any song whose artist none of the last `RECENT` songs had, from the same Mixes as Genre.
+///
+/// Each pick shares the last song's artist or genre, so a whole session stays on the first one.
+pub async fn related(mode: Autoplay, played: &[Track]) -> Option<Track> {
+    let last = played.last()?;
+    match mode {
+        Autoplay::Off => None,
+        Autoplay::Artist => {
+            let by = |t: &Track| main_artist(&t.artist) == main_artist(&last.artist);
+            if let Some(t) = mix(last, played).await.into_iter().find(by) {
+                return Some(t);
+            }
+            let search = format!("ytsearch50:{}", main_artist(&last.artist));
+            songs(&[&search]).await.into_iter().find(|t| by(t) && is_new(t, played))
+        },
+        Autoplay::Genre => {
+            let want = deezer(last).await?.genre;
+            for seed in played.iter().rev().take(MIXES) {
+                for t in mix(seed, played).await {
+                    if deezer(&t).await.is_some_and(|d| d.genre == want) {
+                        return Some(t);
+                    }
+                }
+            }
+            None
+        },
+        Autoplay::Random => {
+            for seed in played.iter().rev().take(MIXES) {
+                let fresh: Vec<_> = mix(seed, played).await.into_iter().filter(|t| new_artist(t, played)).collect();
+                if !fresh.is_empty() {
+                    // A fresh random seed per call: random enough to pick one of 24 without a dependency.
+                    let i = RandomState::new().build_hasher().finish() as usize % fresh.len();
+                    return fresh.into_iter().nth(i);
+                }
+            }
+            None
+        },
+    }
+}
+
+/// Played songs whose Mixes Genre and Random mode look through, newest first, before giving up.
+const MIXES: usize = 3;
+
+/// The songs of `seed`'s YouTube Mix that `played` has not had.
+async fn mix(seed: &Track, played: &[Track]) -> Vec<Track> {
+    let mix = format!("https://www.youtube.com/watch?v={0}&list=RD{0}", seed.id);
     // 24 entries cost the same single request as 5.
-    let j = ytdlp(&["--flat-playlist", "--playlist-items", "2-25", &mix]).await?;
-    j["entries"].as_array()?.iter().filter_map(track).find(|t| is_new(t, played))
+    let mut found = songs(&["--playlist-items", "2-25", &mix]).await;
+    found.retain(|t| is_new(t, played));
+    found
+}
+
+/// Songs Random mode skips an artist for.
+const RECENT: usize = 10;
+
+/// Not by the artist of any of the last `RECENT` played songs.
+fn new_artist(t: &Track, played: &[Track]) -> bool {
+    let a = main_artist(&t.artist);
+    played.iter().rev().take(RECENT).all(|p| main_artist(&p.artist) != a)
+}
+
+/// The first credited artist, as a key: "The Weeknd, JENNIE" and "Weeknd" are both "weeknd", "AC/DC" is "acdc".
+pub fn main_artist(artist: &str) -> String {
+    let a = artist.to_lowercase();
+    let first = [",", " & ", " x ", " feat", " ft.", " ft ", " with "]
+        .iter()
+        .filter_map(|sep| a.find(sep))
+        .min()
+        .map_or(a.as_str(), |i| &a[..i]);
+    let first = first.trim();
+    first.strip_prefix("the ").unwrap_or(first).chars().filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// "Artist - Song" credits the artist; a bare title credits the channel, minus what YouTube or labels append.
+fn artist(title: &str, channel: &str) -> String {
+    match split(title) {
+        Some((artist, _)) => artist.trim().to_owned(),
+        None => {
+            let mut c = channel.trim();
+            for suffix in [" - Topic", "VEVO", "Official", "Music"] {
+                c = c.strip_suffix(suffix).unwrap_or(c).trim_end();
+            }
+            c.to_owned()
+        },
+    }
+}
+
+fn split(title: &str) -> Option<(&str, &str)> {
+    [" - ", " – "].iter().find_map(|d| title.split_once(d))
 }
 
 /// Neither the same video nor another upload of the same song.
 fn is_new(t: &Track, played: &[Track]) -> bool {
-    let words = song(&t.title);
-    played.iter().all(|p| p.id != t.id && !same_song(&words, &song(&p.title)))
+    let (ours, all) = (song(&t.title), words(&t.title));
+    played.iter().all(|p| p.id != t.id && !same_song(&ours, &words(&p.title)) && !same_song(&song(&p.title), &all))
 }
 
-/// One title's words contain the other's: "bury a friend" is "Billie Eilish - bury a friend (Live 2019)".
+/// Every word of one title's song is in the other title: "bury a friend" is "Billie Eilish - bury a friend (Live
+/// 2019)", and "Queen - We Will Rock You" is "WE WILL ROCK YOU - QUEEN ROCK MONTREAL 1981".
 // ponytail: title heuristic. It misses re-uploads with extra words on both sides and skips a different song
 // whose words contain a played one's, both cheap with 24 candidates. Compare durations if either bites.
-fn same_song(a: &HashSet<String>, b: &HashSet<String>) -> bool {
-    let (small, big) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    !small.is_empty() && small.is_subset(big)
+fn same_song(song: &HashSet<String>, title: &HashSet<String>) -> bool {
+    !song.is_empty() && song.is_subset(title)
 }
 
-/// The song's words: the title after "Artist - ", without bracketed parts, numbers, or words every upload adds.
+/// The song's words: the title after "Artist - ".
 /// Dropping the artist matches covers and live takes ("David Gilmour - High Hopes" is "Pink Floyd - High Hopes").
 fn song(title: &str) -> HashSet<String> {
-    let title = [" - ", " – "].iter().find_map(|d| title.split_once(d)).map_or(title, |(_, song)| song);
+    words(split(title).map_or(title, |(_, song)| song))
+}
+
+/// Lowercase words outside brackets, without numbers or words every upload adds, in order.
+fn words<C: FromIterator<String>>(text: &str) -> C {
     const NOISE: [&str; 17] = [
         "official", "video", "music", "audio", "lyrics", "lyric", "live", "hd", "4k", "remastered", "remaster",
         "full", "ft", "feat", "by", "version", "vertical",
     ];
     let mut depth = 0u32;
     let mut kept = String::new();
-    for c in title.chars() {
+    for c in text.chars() {
         match c {
             '(' | '[' => depth += 1,
             ')' | ']' => depth = depth.saturating_sub(1),
@@ -75,6 +172,63 @@ fn song(title: &str) -> HashSet<String> {
     kept.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty() && !w.chars().all(|c| c.is_ascii_digit()) && !NOISE.contains(w))
         .map(str::to_owned)
+        .collect()
+}
+
+/// Deezer's best match for a track. Deezer is free and keyless, and allows 50 requests per 5 s.
+#[derive(Clone, Debug)]
+pub struct Deezer {
+    pub artist: String,
+    pub title: String,
+    /// The primary genre of the album the song is on, as Deezer files it: "Rock", "Pop", "Electro".
+    pub genre: String,
+}
+
+/// Looks the track's artist and song up on Deezer, then the genre of the album it came on.
+pub async fn deezer(t: &Track) -> Option<Deezer> {
+    // Mixes share most songs, so genre mode would look the same ones up again on every pick.
+    // ponytail: never evicted, about 100 bytes a video. Cap it if a bot ever runs genre mode for weeks.
+    static FOUND: LazyLock<Mutex<HashMap<String, Deezer>>> = LazyLock::new(Mutex::default);
+    if let Some(d) = FOUND.lock().unwrap().get(&t.id) {
+        return Some(d.clone());
+    }
+    let d = lookup_deezer(t).await?;
+    FOUND.lock().unwrap().insert(t.id.clone(), d.clone());
+    Some(d)
+}
+
+async fn lookup_deezer(t: &Track) -> Option<Deezer> {
+    let song: Vec<String> = words(split(&t.title).map_or(t.title.as_str(), |(_, s)| s));
+    let q = format!("{} {}", t.artist, song.join(" "));
+    let hit = &get(&format!("https://api.deezer.com/search?limit=1&q={}", encode(&q))).await?["data"][0];
+    let album = get(&format!("https://api.deezer.com/album/{}", hit["album"]["id"].as_u64()?)).await?;
+    Some(Deezer {
+        artist: hit["artist"]["name"].as_str()?.to_owned(),
+        title: hit["title"].as_str()?.to_owned(),
+        genre: album["genres"]["data"][0]["name"].as_str()?.to_owned(),
+    })
+}
+
+/// A Deezer API response, waiting out its quota (code 4) a few times.
+async fn get(url: &str) -> Option<Value> {
+    for _ in 0..4 {
+        let res = HTTP.get(url).send().await.inspect_err(|e| tracing::warn!("deezer: {e}")).ok()?;
+        let v: Value = serde_json::from_slice(&res.bytes().await.ok()?).ok()?;
+        if v["error"]["code"] != 4 {
+            return Some(v);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+    tracing::warn!("deezer quota exceeded: {url}");
+    None
+}
+
+fn encode(q: &str) -> String {
+    q.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
         .collect()
 }
 
@@ -131,6 +285,14 @@ async fn ytdlp(args: &[&str]) -> Option<Value> {
     serde_json::from_slice(&out.stdout).ok()
 }
 
+/// The song-length entries (1 to 12 minutes) of a playlist or search, so no long mix or live stream.
+async fn songs(args: &[&str]) -> Vec<Track> {
+    let Some(j) = ytdlp(&[&["--flat-playlist"][..], args].concat()).await else { return vec![] };
+    let entries = j["entries"].as_array().map_or(&[][..], Vec::as_slice);
+    let song_length = |e: &&Value| e["duration"].as_f64().is_some_and(|d| (60.0..=720.0).contains(&d));
+    entries.iter().filter(song_length).filter_map(track).collect()
+}
+
 fn track(e: &Value) -> Option<Track> {
     let id = e["id"].as_str()?.to_owned();
     let url = match e["webpage_url"].as_str().or(e["url"].as_str()) {
@@ -138,7 +300,8 @@ fn track(e: &Value) -> Option<Track> {
         None => format!("https://www.youtube.com/watch?v={id}"),
     };
     let title = e["title"].as_str().unwrap_or("Unknown").to_owned();
-    Some(Track { title, url, id })
+    let artist = artist(&title, e["channel"].as_str().or(e["uploader"].as_str()).unwrap_or(""));
+    Some(Track { title, url, id, artist })
 }
 
 #[cfg(test)]
@@ -146,7 +309,12 @@ mod tests {
     use super::*;
 
     fn t(id: &str, title: &str) -> Track {
-        Track { title: title.into(), url: String::new(), id: id.into() }
+        by(id, title, "")
+    }
+
+    fn by(id: &str, title: &str, channel: &str) -> Track {
+        let e = serde_json::json!({ "id": id, "title": title, "channel": channel });
+        track(&e).unwrap()
     }
 
     #[test]
@@ -159,6 +327,7 @@ mod tests {
             ("Scorpions - Wind Of Change (Official Music Video)", "Wind of Change (LYRICS) by Scorpions ♪"),
             ("Scorpions - Holiday", "Holiday (lyrics) by Scorpions ♪"),
             ("Pink Floyd - High Hopes (PULSE Restored & Re-Edited)", "David Gilmour - High Hopes (Live At Pompeii)"),
+            ("Queen - We Will Rock You (Live Aid 1985)", "WE WILL ROCK YOU - QUEEN ROCK MONTREAL 1981"),
         ];
         for (played, next) in same {
             assert!(!is_new(&t("b", next), &[t("a", played)]), "{next:?} should repeat {played:?}");
@@ -174,13 +343,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn artist_mode_keeps_songs_whose_main_artist_is_the_last_ones() {
+        let last = by("a", "Billie Eilish - bad guy", "Billie Eilish");
+        let same = [
+            by("b", "Billie Eilish, Khalid - lovely", "Billie Eilish"),
+            by("c", "bury a friend", "Billie Eilish - Topic"),
+            by("d", "ocean eyes", "BillieEilishVEVO"),
+            by("e", "Billie Eilish - ocean eyes (Live)", "Some Fan"),
+        ];
+        let other = [
+            by("f", "Khalid, Billie Eilish - lovely", "Khalid"),
+            by("g", "Lady Gaga, Bruno Mars - Die With A Smile", "Lady Gaga"),
+            by("h", "Billie Jean", "Michael Jackson"),
+        ];
+        for t in same {
+            assert_eq!(main_artist(&t.artist), main_artist(&last.artist), "{t:?}");
+        }
+        for t in other {
+            assert_ne!(main_artist(&t.artist), main_artist(&last.artist), "{t:?}");
+        }
+        assert_eq!(main_artist(&by("i", "Starboy", "The Weeknd").artist), main_artist("Weeknd ft. Daft Punk"));
+        assert_eq!(main_artist(&by("j", "I Want To Break Free", "Queen Official").artist), "queen");
+        assert_eq!(main_artist("AC/DC"), "acdc");
+    }
+
+    #[test]
+    fn random_mode_skips_an_artist_heard_in_the_last_ten_songs() {
+        let played: Vec<_> = (0..=RECENT).map(|i| t(&i.to_string(), &format!("Artist {i} - Song {i}"))).collect();
+        assert!(!new_artist(&t("x", "Artist 10 - Another"), &played));
+        assert!(!new_artist(&t("x", "Artist 1, Someone - Another"), &played));
+        // Artist 0 is eleven songs back.
+        assert!(new_artist(&t("x", "Artist 0 - Another"), &played));
+        assert!(new_artist(&t("x", "Somebody New - Another"), &played));
+    }
+
     #[tokio::test]
-    #[ignore = "runs real yt-dlp against YouTube"]
-    async fn resolves_a_search_and_finds_a_related_track() {
-        let t = resolve("never gonna give you up").await.expect("search result");
+    #[ignore = "runs real yt-dlp against YouTube and Deezer"]
+    async fn resolves_a_search_and_finds_a_related_track_in_every_mode() {
+        let t = resolve("queen bohemian rhapsody").await.expect("search result");
         assert!(!t.id.is_empty() && t.url.starts_with("https://"), "{t:?}");
-        let r = related(std::slice::from_ref(&t)).await.expect("related track");
-        assert_ne!(r.id, t.id);
-        println!("resolved {t:?}\nrelated  {r:?}");
+        let genre = deezer(&t).await.expect("deezer match").genre;
+        for mode in [Autoplay::Artist, Autoplay::Genre, Autoplay::Random] {
+            let r = related(mode, std::slice::from_ref(&t)).await.expect("related track");
+            assert_ne!(r.id, t.id);
+            println!("{mode:?}: {r:?}");
+        }
+        assert!(related(Autoplay::Off, std::slice::from_ref(&t)).await.is_none());
+        println!("resolved {t:?}, genre {genre}");
     }
 }
