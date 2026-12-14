@@ -23,6 +23,8 @@ use crate::source::{self, Resolved, Track};
 
 const EMPTY_AFTER_JOIN: Duration = Duration::from_secs(60);
 const EMPTY_AFTER_LEAVE: Duration = Duration::from_secs(10);
+/// Songs autoplay will not pick again.
+const HISTORY: usize = 200;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, ChoiceParameter)]
 pub enum Repeat {
@@ -47,8 +49,8 @@ pub enum End {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Next {
     Play(Track),
-    /// The queue ran dry with autoplay on: look up a track related to this video id.
-    FetchRelated(String),
+    /// The queue ran dry with autoplay on: look up a track related to the last of these, and none of them.
+    FetchRelated(Vec<Track>),
     Idle,
 }
 
@@ -63,6 +65,8 @@ pub enum Enqueued {
 pub struct Queue {
     current: Option<Track>,
     upcoming: VecDeque<Track>,
+    /// Every track that ended, oldest first, up to `HISTORY`.
+    played: VecDeque<Track>,
     pub repeat: Repeat,
     pub autoplay: bool,
 }
@@ -84,6 +88,10 @@ impl Queue {
 
     pub fn advance(&mut self, end: End) -> Next {
         let Some(done) = self.current.take() else { return Next::Idle };
+        if self.played.len() == HISTORY {
+            self.played.pop_front();
+        }
+        self.played.push_back(done.clone());
         match (end, self.repeat) {
             (End::Failed, _) => {},
             (End::Finished, Repeat::One) => {
@@ -98,7 +106,7 @@ impl Queue {
                 self.current = Some(next.clone());
                 Next::Play(next)
             },
-            None if self.autoplay => Next::FetchRelated(done.id),
+            None if self.autoplay => Next::FetchRelated(self.played.iter().cloned().collect()),
             None => Next::Idle,
         }
     }
@@ -332,8 +340,8 @@ impl Actor {
                 let r = source::lookup(&t).await?;
                 Some((t, r))
             })),
-            Next::FetchRelated(id) => Some(tokio::spawn(async move {
-                let t = source::related(&id).await?;
+            Next::FetchRelated(played) => Some(tokio::spawn(async move {
+                let t = source::related(&played).await?;
                 let r = source::lookup(&t).await?;
                 Some((t, r))
             })),
@@ -356,11 +364,11 @@ impl Actor {
                 self.say(&format!("Now playing: **{}**", t.title)).await;
             },
             (Next::FetchRelated(_), Some((t, r))) => self.autoplay(t, Some(r)).await,
-            (Next::FetchRelated(id), None) => {
+            (Next::FetchRelated(played), None) => {
                 self.stop();
                 let (epoch, tx) = (self.epoch, self.tx.clone());
                 tokio::spawn(async move {
-                    let track = source::related(&id).await;
+                    let track = source::related(&played).await;
                     let _ = tx.send(Cmd::Related { epoch, track }).await;
                 });
             },
@@ -477,14 +485,29 @@ mod tests {
     }
 
     #[test]
-    fn autoplay_asks_for_a_track_related_to_the_last_one() {
+    fn autoplay_asks_for_a_track_related_to_the_last_one_that_was_never_played() {
         let mut q = queue(Repeat::Off, true, &["a", "b"]);
         assert_eq!(q.advance(End::Finished), Next::Play(t("b")));
-        assert_eq!(q.advance(End::Finished), Next::FetchRelated("b".into()));
+        assert_eq!(q.advance(End::Finished), Next::FetchRelated(vec![t("a"), t("b")]));
         assert_eq!(q.current(), None);
         // The related track arrives through the normal enqueue path.
         assert_eq!(q.enqueue(t("r")), Enqueued::Playing);
         assert_eq!(q.current(), Some(&t("r")));
+        assert_eq!(q.advance(End::Skipped), Next::FetchRelated(vec![t("a"), t("b"), t("r")]));
+    }
+
+    #[test]
+    fn autoplay_history_keeps_the_latest_tracks() {
+        let mut q = queue(Repeat::Off, true, &[]);
+        let mut next = Next::Idle;
+        for i in 0..=HISTORY {
+            q.enqueue(t(&i.to_string()));
+            next = q.advance(End::Finished);
+        }
+        let Next::FetchRelated(played) = next else { panic!("{next:?}") };
+        assert_eq!(played.len(), HISTORY);
+        assert_eq!(played.first(), Some(&t("1")));
+        assert_eq!(played.last(), Some(&t(&HISTORY.to_string())));
     }
 
     #[test]
@@ -495,7 +518,7 @@ mod tests {
         assert_eq!(q.advance(End::Finished), Next::Play(t("b")));
         assert_eq!(queue(Repeat::One, false, &["a", "b"]).peek(), Next::Play(t("a")));
         assert_eq!(queue(Repeat::All, false, &["a"]).peek(), Next::Play(t("a")));
-        assert_eq!(queue(Repeat::Off, true, &["a"]).peek(), Next::FetchRelated("a".into()));
+        assert_eq!(queue(Repeat::Off, true, &["a"]).peek(), Next::FetchRelated(vec![t("a")]));
         assert_eq!(queue(Repeat::Off, false, &["a"]).peek(), Next::Idle);
         assert_eq!(Queue::default().peek(), Next::Idle);
     }

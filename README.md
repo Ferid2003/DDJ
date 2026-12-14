@@ -9,7 +9,7 @@ A small Discord music bot. It plays YouTube (or anything yt-dlp can read) into a
 | `/queue` | Current song, the next ten, repeat and autoplay state. |
 | `/np` | The song playing now. |
 | `/repeat <off\|one\|all>` | Repeat nothing, the current song, or the whole queue. |
-| `/autoplay <on>` | When the queue runs out, play a related song from the YouTube Mix. |
+| `/autoplay <on>` | When the queue runs out, play a related song from the YouTube Mix, never one already played this session. |
 | `/stop` | Clear the queue and leave. |
 
 The bot leaves on its own 60 s after joining an empty call, or 10 s after the last person leaves.
@@ -70,6 +70,7 @@ cargo run --release
 ```sh
 cargo test                  # queue state machine
 cargo test -- --ignored     # real yt-dlp search and related lookup
+cargo run --example autoplay_walk [STEPS]   # real autoplay chains, exits 1 on a repeated video
 ```
 
 `examples/dave_spike.rs` is the voice regression check: it joins a channel, plays `spike/tone.ogg`, and

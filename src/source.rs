@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::{collections::HashSet, sync::LazyLock};
 
 use serde_json::Value;
 use serenity::async_trait;
@@ -31,11 +31,51 @@ pub async fn resolve(query: &str) -> Option<Track> {
     }
 }
 
-/// The next track of the video's YouTube Mix, for autoplay.
-pub async fn related(id: &str) -> Option<Track> {
+/// The first song in the last played track's YouTube Mix that `played` has not had yet, for autoplay.
+pub async fn related(played: &[Track]) -> Option<Track> {
+    let id = &played.last()?.id;
     let mix = format!("https://www.youtube.com/watch?v={id}&list=RD{id}");
-    let j = ytdlp(&["--flat-playlist", "--playlist-items", "2-6", &mix]).await?;
-    j["entries"].as_array()?.iter().filter_map(track).find(|t| t.id != id)
+    // 24 entries cost the same single request as 5.
+    let j = ytdlp(&["--flat-playlist", "--playlist-items", "2-25", &mix]).await?;
+    j["entries"].as_array()?.iter().filter_map(track).find(|t| is_new(t, played))
+}
+
+/// Neither the same video nor another upload of the same song.
+fn is_new(t: &Track, played: &[Track]) -> bool {
+    let words = song(&t.title);
+    played.iter().all(|p| p.id != t.id && !same_song(&words, &song(&p.title)))
+}
+
+/// One title's words contain the other's: "bury a friend" is "Billie Eilish - bury a friend (Live 2019)".
+// ponytail: title heuristic. It misses re-uploads with extra words on both sides and skips a different song
+// whose words contain a played one's, both cheap with 24 candidates. Compare durations if either bites.
+fn same_song(a: &HashSet<String>, b: &HashSet<String>) -> bool {
+    let (small, big) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    !small.is_empty() && small.is_subset(big)
+}
+
+/// The song's words: the title after "Artist - ", without bracketed parts, numbers, or words every upload adds.
+/// Dropping the artist matches covers and live takes ("David Gilmour - High Hopes" is "Pink Floyd - High Hopes").
+fn song(title: &str) -> HashSet<String> {
+    let title = [" - ", " – "].iter().find_map(|d| title.split_once(d)).map_or(title, |(_, song)| song);
+    const NOISE: [&str; 17] = [
+        "official", "video", "music", "audio", "lyrics", "lyric", "live", "hd", "4k", "remastered", "remaster",
+        "full", "ft", "feat", "by", "version", "vertical",
+    ];
+    let mut depth = 0u32;
+    let mut kept = String::new();
+    for c in title.chars() {
+        match c {
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            c if depth == 0 => kept.extend(c.to_lowercase()),
+            _ => {},
+        }
+    }
+    kept.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty() && !w.chars().all(|c| c.is_ascii_digit()) && !NOISE.contains(w))
+        .map(str::to_owned)
+        .collect()
 }
 
 /// A track whose yt-dlp lookup already ran, so playing it only opens the stream.
@@ -105,12 +145,41 @@ fn track(e: &Value) -> Option<Track> {
 mod tests {
     use super::*;
 
+    fn t(id: &str, title: &str) -> Track {
+        Track { title: title.into(), url: String::new(), id: id.into() }
+    }
+
+    #[test]
+    fn another_upload_of_a_played_song_is_not_new() {
+        // Pairs autoplay served back to back before this check existed.
+        let same = [
+            ("Modern Talking - Cheri Cheri Lady (Official Video)", "Modern Talking - Cheri Cheri Lady (Goldene Europa 1985)"),
+            ("Billie Eilish - bury a friend", "bury a friend"),
+            ("Queen – Bohemian Rhapsody (Official Video Remastered)", "Queen - Bohemian Rhapsody 1981 Live Video Full HD"),
+            ("Scorpions - Wind Of Change (Official Music Video)", "Wind of Change (LYRICS) by Scorpions ♪"),
+            ("Scorpions - Holiday", "Holiday (lyrics) by Scorpions ♪"),
+            ("Pink Floyd - High Hopes (PULSE Restored & Re-Edited)", "David Gilmour - High Hopes (Live At Pompeii)"),
+        ];
+        for (played, next) in same {
+            assert!(!is_new(&t("b", next), &[t("a", played)]), "{next:?} should repeat {played:?}");
+        }
+        assert!(!is_new(&t("a", "anything"), &[t("a", "Modern Talking - Brother Louie")]));
+    }
+
+    #[test]
+    fn a_different_song_by_the_same_artist_is_new() {
+        let played = [t("a", "Billie Eilish - bad guy"), t("b", "Scorpions - Wind Of Change")];
+        for next in ["Billie Eilish - bury a friend", "Billie Eilish, Khalid - lovely", "Scorpions - Still Loving You", "Holiday"] {
+            assert!(is_new(&t("c", next), &played), "{next:?}");
+        }
+    }
+
     #[tokio::test]
     #[ignore = "runs real yt-dlp against YouTube"]
     async fn resolves_a_search_and_finds_a_related_track() {
         let t = resolve("never gonna give you up").await.expect("search result");
         assert!(!t.id.is_empty() && t.url.starts_with("https://"), "{t:?}");
-        let r = related(&t.id).await.expect("related track");
+        let r = related(std::slice::from_ref(&t)).await.expect("related track");
         assert_ne!(r.id, t.id);
         println!("resolved {t:?}\nrelated  {r:?}");
     }
