@@ -20,6 +20,8 @@ pub struct Track {
     pub id: String,
     /// Who the title or channel credits, as written: "Billie Eilish, Khalid".
     pub artist: String,
+    /// The upload's length, when the search or playlist gave one.
+    pub secs: Option<u32>,
 }
 
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
@@ -175,6 +177,10 @@ fn words<C: FromIterator<String>>(text: &str) -> C {
         .collect()
 }
 
+/// Seconds an upload may differ from the Deezer record and still be it: the official videos that are the record
+/// ran up to 6 s longer, the shortest skit seen added 10 s (2026-12-15).
+pub const SAME_LENGTH: u32 = 8;
+
 /// Deezer's best match for a track. Deezer is free and keyless, and allows 50 requests per 5 s.
 #[derive(Clone, Debug)]
 pub struct Deezer {
@@ -182,6 +188,8 @@ pub struct Deezer {
     pub title: String,
     /// The primary genre of the album the song is on, as Deezer files it: "Rock", "Pop", "Electro".
     pub genre: String,
+    /// The record's length.
+    pub secs: u32,
 }
 
 /// Looks the track's artist and song up on Deezer, then the genre of the album it came on.
@@ -199,13 +207,18 @@ pub async fn deezer(t: &Track) -> Option<Deezer> {
 
 async fn lookup_deezer(t: &Track) -> Option<Deezer> {
     let song: Vec<String> = words(split(&t.title).map_or(t.title.as_str(), |(_, s)| s));
-    let q = format!("{} {}", t.artist, song.join(" "));
-    let hit = &get(&format!("https://api.deezer.com/search?limit=1&q={}", encode(&q))).await?["data"][0];
+    search_deezer(&format!("{} {}", t.artist, song.join(" "))).await
+}
+
+/// Deezer's best match for a search, such as "queen bohemian rhapsody".
+pub async fn search_deezer(q: &str) -> Option<Deezer> {
+    let hit = &get(&format!("https://api.deezer.com/search?limit=1&q={}", encode(q))).await?["data"][0];
     let album = get(&format!("https://api.deezer.com/album/{}", hit["album"]["id"].as_u64()?)).await?;
     Some(Deezer {
         artist: hit["artist"]["name"].as_str()?.to_owned(),
         title: hit["title"].as_str()?.to_owned(),
         genre: album["genres"]["data"][0]["name"].as_str()?.to_owned(),
+        secs: hit["duration"].as_u64()? as u32,
     })
 }
 
@@ -301,7 +314,8 @@ fn track(e: &Value) -> Option<Track> {
     };
     let title = e["title"].as_str().unwrap_or("Unknown").to_owned();
     let artist = artist(&title, e["channel"].as_str().or(e["uploader"].as_str()).unwrap_or(""));
-    Some(Track { title, url, id, artist })
+    let secs = e["duration"].as_f64().map(|d| d as u32);
+    Some(Track { title, url, id, artist, secs })
 }
 
 #[cfg(test)]
@@ -376,6 +390,52 @@ mod tests {
         // Artist 0 is eleven songs back.
         assert!(new_artist(&t("x", "Artist 0 - Another"), &played));
         assert!(new_artist(&t("x", "Somebody New - Another"), &played));
+    }
+
+    /// Searches for songs whose music video is not the record (spoken or skit intros and outros, sound effects,
+    /// longer cuts), then the autoplay walk's seeds.
+    const SEARCHES: [&str; 9] = [
+        "lady gaga telephone",
+        "michael jackson thriller",
+        "taylor swift blank space",
+        "taylor swift look what you made me do",
+        "psy gangnam style",
+        "never gonna give you up",
+        "daft punk one more time",
+        "billie eilish bad guy",
+        "queen bohemian rhapsody",
+    ];
+
+    #[tokio::test]
+    #[ignore = "runs real yt-dlp against YouTube and Deezer"]
+    async fn a_search_plays_the_record_not_a_music_video_cut() {
+        let rows = SEARCHES.map(|q| {
+            tokio::spawn(async move {
+                let search = format!("ytsearch10:{q}");
+                let args = ["--flat-playlist", search.as_str()];
+                let (t, j) = tokio::join!(resolve(q), ytdlp(&args));
+                let t = t.expect(q);
+                // Track has no channel: read it off the same search, when it still ranks the pick.
+                let e = j.as_ref().and_then(|j| j["entries"].as_array()?.iter().find(|e| e["id"] == t.id.as_str()));
+                let channel = e.and_then(|e| e["channel"].as_str()).unwrap_or("?").to_owned();
+                let d = search_deezer(q).await;
+                (q, t, channel, d)
+            })
+        });
+        let mut cuts = vec![];
+        for row in rows {
+            let (q, t, channel, d) = row.await.unwrap();
+            let want = d.map(|d| d.secs);
+            let cut = t.secs.zip(want).is_some_and(|(s, w)| s.abs_diff(w) > SAME_LENGTH);
+            if cut {
+                cuts.push(q);
+            }
+            let shown = |s: Option<u32>| s.map_or("?".into(), |s| s.to_string());
+            let (secs, want) = (shown(t.secs), shown(want));
+            let verdict = if cut { "VIDEO CUT" } else { "record" };
+            println!("{q:<38} | {} | {channel:<20} | {secs:>4}s | deezer {want:>4}s | {verdict:<9} | {}", t.id, t.title);
+        }
+        assert!(cuts.is_empty(), "plays a video cut for {cuts:?}");
     }
 
     #[tokio::test]

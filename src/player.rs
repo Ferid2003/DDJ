@@ -439,7 +439,8 @@ mod tests {
     use super::*;
 
     fn t(id: &str) -> Track {
-        Track { title: id.to_uppercase(), url: format!("https://youtu.be/{id}"), id: id.into(), artist: String::new() }
+        let url = format!("https://youtu.be/{id}");
+        Track { title: id.to_uppercase(), url, id: id.into(), artist: String::new(), secs: None }
     }
 
     fn queue(repeat: Repeat, autoplay: Autoplay, ids: &[&str]) -> Queue {

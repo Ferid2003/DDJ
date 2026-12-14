@@ -41,6 +41,17 @@ fn named_song(d: &source::Deezer, youtube_title: &str) -> Option<String> {
     words(&key).is_subset(&words(youtube_title)).then_some(key)
 }
 
+/// The upload's length against the Deezer record's, "CUT" when it is not the record.
+fn length(t: &Track, d: Option<&source::Deezer>) -> String {
+    match (t.secs, d) {
+        (Some(s), Some(d)) => {
+            let cut = if s.abs_diff(d.secs) > source::SAME_LENGTH { " CUT" } else { "" };
+            format!("{s}s, record {}s{cut}", d.secs)
+        },
+        (s, _) => format!("{s:?}s"),
+    }
+}
+
 async fn walk(mode: Autoplay, seed: &str, steps: usize) -> (String, bool) {
     let mut out = String::new();
     let Some(first) = source::resolve(seed).await else {
@@ -55,6 +66,7 @@ async fn walk(mode: Autoplay, seed: &str, steps: usize) -> (String, bool) {
     let mut played: Vec<Track> = vec![first.clone()];
     let mut songs: HashSet<String> = seed_info.iter().filter_map(|d| named_song(d, &first.title)).collect();
     let mut fails: Vec<String> = vec![];
+    let mut cuts = 0;
     for i in 1..=steps {
         let Some(t) = source::related(mode, &played).await else {
             fails.push(format!("ran dry after {} picks", i - 1));
@@ -77,8 +89,12 @@ async fn walk(mode: Autoplay, seed: &str, steps: usize) -> (String, bool) {
         let genre = info.as_ref().map_or("?", |d| d.genre.as_str());
         let song = info.as_ref().map_or("?", |d| d.title.as_str());
         fails.extend(flags.iter().map(|f| format!("pick {i}: {f}")));
+        // Not a failure: a Mix can hold a song whose record YouTube does not have.
+        let length = length(&t, info.as_ref());
+        cuts += usize::from(length.ends_with("CUT"));
         let flags = flags.join(" ");
-        let _ = writeln!(out, "  {i} {} | {} | {} | deezer {genre:?} {song:?} {flags}", t.id, t.artist, t.title);
+        let (id, by, title) = (&t.id, &t.artist, &t.title);
+        let _ = writeln!(out, "  {i} {id} | {by} | {title} | {length} | deezer {genre:?} {song:?} {flags}");
         played.push(t);
     }
     let artists: HashSet<_> = played[1..].iter().map(|t| source::main_artist(&t.artist)).collect();
@@ -86,7 +102,7 @@ async fn walk(mode: Autoplay, seed: &str, steps: usize) -> (String, bool) {
         fails.push(format!("{} artists, want at least {MIN_ARTISTS}", artists.len()));
     }
     let verdict = if fails.is_empty() { "PASS".into() } else { format!("FAIL: {}", fails.join("; ")) };
-    let _ = writeln!(out, "  {} picks, {} artists: {verdict}", played.len() - 1, artists.len());
+    let _ = writeln!(out, "  {} picks, {} artists, {cuts} video cuts: {verdict}", played.len() - 1, artists.len());
     (out, fails.is_empty())
 }
 
