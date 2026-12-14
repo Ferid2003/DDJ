@@ -337,13 +337,20 @@ async fn video(url: &str) -> Option<(Track, Resolved)> {
 pub fn input(track: &Track, resolved: Option<Resolved>) -> Input {
     match resolved {
         Some(r) => Input::Lazy(Box::new(r)),
-        None => YoutubeDl::new(HTTP.clone(), track.url.clone()).into(),
+        None => YoutubeDl::new(HTTP.clone(), track.url.clone())
+            .user_args(vec!["--extractor-args".into(), EXTRACTOR_ARGS.into()])
+            .into(),
     }
 }
 
+/// Skips the work a song lookup does that playing it never uses: the HLS manifest, and the `tv_samsung`
+/// client that newer yt-dlp adds by default, whose stream URLs need a deno JS challenge solve (about 2 s).
+// ponytail: if YouTube ever serves audio only to tv_samsung, lookups fail; drop `-tv_samsung` then.
+const EXTRACTOR_ARGS: &str = "youtube:skip=hls;player_client=default,-tv_samsung";
+
 async fn ytdlp(args: &[&str]) -> Option<Value> {
     let out = Command::new("yt-dlp")
-        .args(["-J", "--no-warnings"])
+        .args(["-J", "--no-warnings", "--extractor-args", EXTRACTOR_ARGS])
         .args(args)
         .kill_on_drop(true)
         .output()
