@@ -303,12 +303,34 @@ impl Compose for Resolved {
     }
 }
 
+/// What the first `/play` plays, looked up for playing: a URL's video in one yt-dlp run, or `resolve`'s pick of a
+/// search and then its lookup, so the first song is the record too.
+pub async fn fetch(query: &str) -> Option<(Track, Resolved)> {
+    if query.starts_with("https://") || query.starts_with("http://") {
+        return video(query).await;
+    }
+    let t = resolve(query).await?;
+    let (_, r) = video(&t.url).await?;
+    Some((t, r))
+}
+
 /// Runs the yt-dlp lookup songbird would otherwise run when the track starts.
 // ponytail: YouTube stream URLs expire after about 6 h, so a lookup made before a longer track would fail to play.
-pub async fn lookup(track: &Track) -> Option<Resolved> {
-    let mut ytdl = YoutubeDl::new(HTTP.clone(), track.url.clone());
-    let out = ytdl.query(1).await.inspect_err(|e| tracing::warn!("yt-dlp {}: {e}", track.url)).ok()?;
-    Some(Resolved { ytdl, out: out.into_iter().next()? })
+pub async fn lookup(t: &Track) -> Option<Resolved> {
+    Some(video(&t.url).await?.1)
+}
+
+/// A URL's video (a playlist's first), with the stream songbird's own lookup would pick.
+async fn video(url: &str) -> Option<(Track, Resolved)> {
+    let j = ytdlp(&["--no-playlist", "--playlist-items", "1", "-f", "ba[abr>0][vcodec=none]/best", url]).await?;
+    let e = match j["entries"].as_array() {
+        Some(entries) => entries.first()?,
+        None => &j,
+    };
+    let out: YoutubeDlOutput =
+        serde_json::from_value(e.clone()).inspect_err(|err| tracing::warn!("yt-dlp {url}: {err}")).ok()?;
+    let track = track(e)?;
+    Some((track.clone(), Resolved { ytdl: YoutubeDl::new(HTTP.clone(), track.url), out }))
 }
 
 /// Plays `resolved` when the lookup already ran, else looks the track up when it starts.

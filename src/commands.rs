@@ -27,8 +27,9 @@ async fn play(ctx: Ctx<'_>, #[description = "Search terms or a URL"] query: Stri
         ctx.say("Join a voice channel first.").await?;
         return Ok(());
     };
-    ctx.defer().await?;
-    let reply = play_query(&ctx.data().players, ctx.serenity_context(), guild, voice, ctx.channel_id(), &query).await;
+    let work = play_query(&ctx.data().players, ctx.serenity_context(), guild, voice, ctx.channel_id(), &query);
+    let (deferred, reply) = tokio::join!(ctx.defer(), work);
+    deferred?;
     ctx.say(reply).await?;
     Ok(())
 }
@@ -42,12 +43,30 @@ pub async fn play_query(
     text: ChannelId,
     query: &str,
 ) -> String {
-    let Some(track) = source::resolve(query).await else { return format!("Nothing found for: {query}") };
-    let player = match players.get_or_spawn(ctx, guild, voice, text).await {
+    let nothing = || format!("Nothing found for: {query}");
+    let (track, resolved, player) = if players.get(guild).await.is_none() {
+        // The first song: look it up in full while joining voice, so it starts as soon as both are done.
+        let (found, player) = tokio::join!(source::fetch(query), players.get_or_spawn(ctx, guild, voice, text));
+        let Some((track, resolved)) = found else {
+            // Leave the call this joined for nothing, unless another /play started a song meanwhile.
+            if let Ok(p) = player
+                && p.ask(Cmd::NowPlaying).await.flatten().is_none()
+            {
+                p.send(Cmd::Stop).await;
+            }
+            return nothing();
+        };
+        (track, Some(resolved), player)
+    } else {
+        // Queued behind a playing song: the cheaper search answers sooner, and look-ahead looks it up later.
+        let Some(track) = source::resolve(query).await else { return nothing() };
+        (track, None, players.get_or_spawn(ctx, guild, voice, text).await)
+    };
+    let player = match player {
         Ok(p) => p,
         Err(msg) => return msg,
     };
-    match player.ask(|tx| Cmd::Enqueue(track.clone(), tx)).await {
+    match player.ask(|tx| Cmd::Enqueue(track.clone(), resolved, tx)).await {
         Some(Enqueued::Playing) => format!("Now playing: **{}**", track.title),
         Some(Enqueued::Queued(n)) => format!("Queued #{n}: **{}**", track.title),
         None => "The player just stopped, try again.".into(),

@@ -144,7 +144,8 @@ impl Queue {
 }
 
 pub enum Cmd {
-    Enqueue(Track, oneshot::Sender<Enqueued>),
+    /// The lookup, when the caller already ran it, is used only if the track plays now.
+    Enqueue(Track, Option<Resolved>, oneshot::Sender<Enqueued>),
     Skip,
     Stop,
     Queue(oneshot::Sender<String>),
@@ -297,10 +298,10 @@ impl Actor {
             };
             match cmd {
                 None | Some(Cmd::Stop) => break,
-                Some(Cmd::Enqueue(track, reply)) => {
+                Some(Cmd::Enqueue(track, resolved, reply)) => {
                     let enqueued = self.queue.enqueue(track.clone());
                     if enqueued == Enqueued::Playing {
-                        self.play(&track, None).await;
+                        self.play(&track, resolved).await;
                     }
                     let _ = reply.send(enqueued);
                 },
