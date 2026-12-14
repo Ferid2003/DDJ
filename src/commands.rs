@@ -3,6 +3,7 @@ use crate::{
     source,
 };
 use poise::ChoiceParameter;
+use serenity::all::{ChannelId, Context, GuildId};
 
 #[derive(Default)]
 pub struct Data {
@@ -27,24 +28,30 @@ async fn play(ctx: Ctx<'_>, #[description = "Search terms or a URL"] query: Stri
         return Ok(());
     };
     ctx.defer().await?;
-    let Some(track) = source::resolve(&query).await else {
-        ctx.say(format!("Nothing found for: {query}")).await?;
-        return Ok(());
-    };
-    let player = match ctx.data().players.get_or_spawn(ctx.serenity_context(), guild, voice, ctx.channel_id()).await {
+    let reply = play_query(&ctx.data().players, ctx.serenity_context(), guild, voice, ctx.channel_id(), &query).await;
+    ctx.say(reply).await?;
+    Ok(())
+}
+
+/// What `/play` does once it knows the caller's voice channel. Returns the reply.
+pub async fn play_query(
+    players: &Players,
+    ctx: &Context,
+    guild: GuildId,
+    voice: ChannelId,
+    text: ChannelId,
+    query: &str,
+) -> String {
+    let Some(track) = source::resolve(query).await else { return format!("Nothing found for: {query}") };
+    let player = match players.get_or_spawn(ctx, guild, voice, text).await {
         Ok(p) => p,
-        Err(msg) => {
-            ctx.say(msg).await?;
-            return Ok(());
-        },
+        Err(msg) => return msg,
     };
-    let reply = match player.ask(|tx| Cmd::Enqueue(track.clone(), tx)).await {
+    match player.ask(|tx| Cmd::Enqueue(track.clone(), tx)).await {
         Some(Enqueued::Playing) => format!("Now playing: **{}**", track.title),
         Some(Enqueued::Queued(n)) => format!("Queued #{n}: **{}**", track.title),
         None => "The player just stopped, try again.".into(),
-    };
-    ctx.say(reply).await?;
-    Ok(())
+    }
 }
 
 /// Skip the current song
