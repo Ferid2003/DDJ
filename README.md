@@ -54,8 +54,8 @@ docker run -d --name ddj --restart unless-stopped --env-file .env --memory 256m 
 To update, `docker pull` again, then remove and rerun the container. If you must build on a Pi, cap the
 parallel jobs with `docker build --build-arg JOBS=1 -t ddj .`.
 
-YouTube changes often break old yt-dlp releases. Update it in the running container with
-`docker exec ddj yt-dlp -U`, or rebuild the image to get the latest release.
+YouTube changes often break old yt-dlp releases. The image can't update yt-dlp in place; rebuild it
+(or pull a newer one) to get the latest release.
 
 ## Run locally
 
