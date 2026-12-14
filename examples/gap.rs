@@ -1,5 +1,5 @@
 // Gap check: drives the real player in a live voice channel and measures the silence between songs.
-// It plays a 31 s Nokia ringtone twice with autoplay on, so it sees one queue gap and one autoplay gap.
+// It plays a 31 s Nokia ringtone twice with autoplay on random, so it sees one queue gap and one autoplay gap.
 // The video must have a YouTube Mix for autoplay to find a related song; "Me at the zoo" has none.
 // A gap is songbird's Playable event for the next track minus the End event of the previous one.
 // Run (the deployed bot must not be in a voice channel of GUILD_ID):
@@ -15,7 +15,7 @@ use std::{
 };
 
 use ddj::{
-    player::{Cmd, Players},
+    player::{Autoplay, Cmd, Players},
     source,
 };
 use serenity::{
@@ -146,7 +146,7 @@ async fn main() {
             call.add_global_event(Event::Track(ev), Recorder(name, tx.clone()));
         }
     }
-    player.send(Cmd::Autoplay(true)).await;
+    player.send(Cmd::Autoplay(Autoplay::Random)).await;
     for _ in 0..2 {
         player.ask(|reply| Cmd::Enqueue(track.clone(), reply)).await;
     }

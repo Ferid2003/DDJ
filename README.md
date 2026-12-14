@@ -6,10 +6,10 @@ A small Discord music bot. It plays YouTube (or anything yt-dlp can read) into a
 | --- | --- |
 | `/play <query>` | Search or URL. Joins your voice channel and plays, or queues. |
 | `/skip` | Next song. |
-| `/queue` | Current song, the next ten, repeat and autoplay state. |
+| `/queue` | Current song, the next ten, repeat and autoplay modes. |
 | `/np` | The song playing now. |
 | `/repeat <off\|one\|all>` | Repeat nothing, the current song, or the whole queue. |
-| `/autoplay <on>` | When the queue runs out, play a related song from the YouTube Mix, never one already played this session. |
+| `/autoplay <off\|artist\|genre\|random>` | When the queue runs out, keep playing songs: by the last song's artist, of its genre (as Deezer files the song's album), or from its YouTube Mix by an artist not heard in the last 10 songs. Never a song already played this session. |
 | `/stop` | Clear the queue and leave. |
 
 The bot leaves on its own 60 s after joining an empty call, or 10 s after the last person leaves.
@@ -69,7 +69,7 @@ cargo run --release
 
 ```sh
 cargo test                  # queue state machine
-cargo test -- --ignored     # real yt-dlp search and related lookup
+cargo test -- --ignored     # real yt-dlp search and one autoplay pick per mode
 cargo run --example autoplay_walk [STEPS]   # real autoplay chains, exits 1 on a repeated video
 ```
 

@@ -37,6 +37,20 @@ pub enum Repeat {
     All,
 }
 
+/// What autoplay plays when the queue runs out; see `source::related`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, ChoiceParameter)]
+pub enum Autoplay {
+    #[default]
+    #[name = "off"]
+    Off,
+    #[name = "artist"]
+    Artist,
+    #[name = "genre"]
+    Genre,
+    #[name = "random"]
+    Random,
+}
+
 /// How the current track stopped.
 #[derive(Clone, Copy, Debug)]
 pub enum End {
@@ -49,8 +63,8 @@ pub enum End {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Next {
     Play(Track),
-    /// The queue ran dry with autoplay on: look up a track related to the last of these, and none of them.
-    FetchRelated(Vec<Track>),
+    /// The queue ran dry with autoplay on: look up a track for `mode` after the last of `played`, and none of them.
+    FetchRelated { mode: Autoplay, played: Vec<Track> },
     Idle,
 }
 
@@ -68,7 +82,7 @@ pub struct Queue {
     /// Every track that ended, oldest first, up to `HISTORY`.
     played: VecDeque<Track>,
     pub repeat: Repeat,
-    pub autoplay: bool,
+    pub autoplay: Autoplay,
 }
 
 impl Queue {
@@ -106,8 +120,8 @@ impl Queue {
                 self.current = Some(next.clone());
                 Next::Play(next)
             },
-            None if self.autoplay => Next::FetchRelated(self.played.iter().cloned().collect()),
-            None => Next::Idle,
+            None if self.autoplay == Autoplay::Off => Next::Idle,
+            None => Next::FetchRelated { mode: self.autoplay, played: self.played.iter().cloned().collect() },
         }
     }
 
@@ -117,11 +131,7 @@ impl Queue {
     }
 
     pub fn view(&self) -> String {
-        let mut s = format!(
-            "**Queue** (repeat: {}, autoplay: {})\n",
-            self.repeat.name(),
-            if self.autoplay { "on" } else { "off" }
-        );
+        let mut s = format!("**Queue** (repeat: {}, autoplay: {})\n", self.repeat.name(), self.autoplay.name());
         s += &self.current.as_ref().map_or("(idle)".into(), |t| format!("Playing: {}", t.title));
         for (i, t) in self.upcoming.iter().take(10).enumerate() {
             s += &format!("\n{}. {}", i + 1, t.title);
@@ -140,7 +150,7 @@ pub enum Cmd {
     Queue(oneshot::Sender<String>),
     NowPlaying(oneshot::Sender<Option<Track>>),
     Repeat(Repeat),
-    Autoplay(bool),
+    Autoplay(Autoplay),
     /// From songbird; ignored unless `handle` is the track playing now.
     TrackEnded { handle: TrackHandle, failed: bool },
     /// Autoplay lookup result; ignored unless `epoch` is still current.
@@ -302,7 +312,7 @@ impl Actor {
                 Some(Cmd::Queue(reply)) => drop(reply.send(self.queue.view())),
                 Some(Cmd::NowPlaying(reply)) => drop(reply.send(self.queue.current().cloned())),
                 Some(Cmd::Repeat(r)) => self.queue.repeat = r,
-                Some(Cmd::Autoplay(on)) => self.queue.autoplay = on,
+                Some(Cmd::Autoplay(mode)) => self.queue.autoplay = mode,
                 Some(Cmd::TrackEnded { handle, failed }) => {
                     if self.playing.as_ref().is_none_or(|p| p.uuid() != handle.uuid()) {
                         continue;
@@ -340,8 +350,8 @@ impl Actor {
                 let r = source::lookup(&t).await?;
                 Some((t, r))
             })),
-            Next::FetchRelated(played) => Some(tokio::spawn(async move {
-                let t = source::related(&played).await?;
+            Next::FetchRelated { mode, played } => Some(tokio::spawn(async move {
+                let t = source::related(mode, &played).await?;
                 let r = source::lookup(&t).await?;
                 Some((t, r))
             })),
@@ -363,12 +373,12 @@ impl Actor {
                 self.play(&t, ready.map(|(_, r)| r)).await;
                 self.say(&format!("Now playing: **{}**", t.title)).await;
             },
-            (Next::FetchRelated(_), Some((t, r))) => self.autoplay(t, Some(r)).await,
-            (Next::FetchRelated(played), None) => {
+            (Next::FetchRelated { .. }, Some((t, r))) => self.autoplay(t, Some(r)).await,
+            (Next::FetchRelated { mode, played }, None) => {
                 self.stop();
                 let (epoch, tx) = (self.epoch, self.tx.clone());
                 tokio::spawn(async move {
-                    let track = source::related(&played).await;
+                    let track = source::related(mode, &played).await;
                     let _ = tx.send(Cmd::Related { epoch, track }).await;
                 });
             },
@@ -429,10 +439,10 @@ mod tests {
     use super::*;
 
     fn t(id: &str) -> Track {
-        Track { title: id.to_uppercase(), url: format!("https://youtu.be/{id}"), id: id.into() }
+        Track { title: id.to_uppercase(), url: format!("https://youtu.be/{id}"), id: id.into(), artist: String::new() }
     }
 
-    fn queue(repeat: Repeat, autoplay: bool, ids: &[&str]) -> Queue {
+    fn queue(repeat: Repeat, autoplay: Autoplay, ids: &[&str]) -> Queue {
         let mut q = Queue { repeat, autoplay, ..Queue::default() };
         for id in ids {
             q.enqueue(t(id));
@@ -451,7 +461,7 @@ mod tests {
 
     #[test]
     fn repeat_off_plays_in_order_then_idles() {
-        let mut q = queue(Repeat::Off, false, &["a", "b", "c"]);
+        let mut q = queue(Repeat::Off, Autoplay::Off, &["a", "b", "c"]);
         assert_eq!(q.advance(End::Finished), Next::Play(t("b")));
         assert_eq!(q.advance(End::Skipped), Next::Play(t("c")));
         assert_eq!(q.advance(End::Finished), Next::Idle);
@@ -461,7 +471,7 @@ mod tests {
 
     #[test]
     fn repeat_one_replays_until_skipped() {
-        let mut q = queue(Repeat::One, false, &["a", "b"]);
+        let mut q = queue(Repeat::One, Autoplay::Off, &["a", "b"]);
         assert_eq!(q.advance(End::Finished), Next::Play(t("a")));
         assert_eq!(q.advance(End::Finished), Next::Play(t("a")));
         assert_eq!(q.advance(End::Skipped), Next::Play(t("b")));
@@ -470,7 +480,7 @@ mod tests {
 
     #[test]
     fn repeat_all_cycles_the_queue_and_skip_keeps_the_track() {
-        let mut q = queue(Repeat::All, true, &["a", "b"]);
+        let mut q = queue(Repeat::All, Autoplay::Artist, &["a", "b"]);
         assert_eq!(q.advance(End::Finished), Next::Play(t("b")));
         assert_eq!(q.advance(End::Skipped), Next::Play(t("a")));
         assert_eq!(q.advance(End::Finished), Next::Play(t("b")));
@@ -478,33 +488,49 @@ mod tests {
 
     #[test]
     fn failed_track_is_dropped_even_under_repeat() {
-        let mut q = queue(Repeat::One, false, &["a", "b"]);
+        let mut q = queue(Repeat::One, Autoplay::Off, &["a", "b"]);
         assert_eq!(q.advance(End::Failed), Next::Play(t("b")));
-        let mut q = queue(Repeat::All, false, &["a"]);
+        let mut q = queue(Repeat::All, Autoplay::Off, &["a"]);
         assert_eq!(q.advance(End::Failed), Next::Idle);
     }
 
     #[test]
-    fn autoplay_asks_for_a_track_related_to_the_last_one_that_was_never_played() {
-        let mut q = queue(Repeat::Off, true, &["a", "b"]);
+    fn autoplay_asks_for_a_track_in_its_mode_after_the_last_one_that_was_never_played() {
+        let mut q = queue(Repeat::Off, Autoplay::Genre, &["a", "b"]);
         assert_eq!(q.advance(End::Finished), Next::Play(t("b")));
-        assert_eq!(q.advance(End::Finished), Next::FetchRelated(vec![t("a"), t("b")]));
+        let fetch = |played: &[&str]| Next::FetchRelated {
+            mode: Autoplay::Genre,
+            played: played.iter().map(|id| t(id)).collect(),
+        };
+        assert_eq!(q.advance(End::Finished), fetch(&["a", "b"]));
         assert_eq!(q.current(), None);
         // The related track arrives through the normal enqueue path.
         assert_eq!(q.enqueue(t("r")), Enqueued::Playing);
         assert_eq!(q.current(), Some(&t("r")));
-        assert_eq!(q.advance(End::Skipped), Next::FetchRelated(vec![t("a"), t("b"), t("r")]));
+        assert_eq!(q.advance(End::Skipped), fetch(&["a", "b", "r"]));
+    }
+
+    #[test]
+    fn autoplay_mode_set_mid_song_decides_what_follows_it() {
+        for mode in [Autoplay::Artist, Autoplay::Genre, Autoplay::Random] {
+            let mut q = queue(Repeat::Off, Autoplay::Off, &["a"]);
+            assert_eq!(q.peek(), Next::Idle);
+            q.autoplay = mode;
+            assert_eq!(q.peek(), Next::FetchRelated { mode, played: vec![t("a")] });
+            q.autoplay = Autoplay::Off;
+            assert_eq!(q.advance(End::Finished), Next::Idle);
+        }
     }
 
     #[test]
     fn autoplay_history_keeps_the_latest_tracks() {
-        let mut q = queue(Repeat::Off, true, &[]);
+        let mut q = queue(Repeat::Off, Autoplay::Artist, &[]);
         let mut next = Next::Idle;
         for i in 0..=HISTORY {
             q.enqueue(t(&i.to_string()));
             next = q.advance(End::Finished);
         }
-        let Next::FetchRelated(played) = next else { panic!("{next:?}") };
+        let Next::FetchRelated { played, .. } = next else { panic!("{next:?}") };
         assert_eq!(played.len(), HISTORY);
         assert_eq!(played.first(), Some(&t("1")));
         assert_eq!(played.last(), Some(&t(&HISTORY.to_string())));
@@ -512,21 +538,25 @@ mod tests {
 
     #[test]
     fn peek_shows_what_plays_after_the_current_track_finishes() {
-        let mut q = queue(Repeat::Off, false, &["a", "b"]);
+        let mut q = queue(Repeat::Off, Autoplay::Off, &["a", "b"]);
         assert_eq!(q.peek(), Next::Play(t("b")));
         assert_eq!(q.current(), Some(&t("a")));
         assert_eq!(q.advance(End::Finished), Next::Play(t("b")));
-        assert_eq!(queue(Repeat::One, false, &["a", "b"]).peek(), Next::Play(t("a")));
-        assert_eq!(queue(Repeat::All, false, &["a"]).peek(), Next::Play(t("a")));
-        assert_eq!(queue(Repeat::Off, true, &["a"]).peek(), Next::FetchRelated(vec![t("a")]));
-        assert_eq!(queue(Repeat::Off, false, &["a"]).peek(), Next::Idle);
+        assert_eq!(queue(Repeat::One, Autoplay::Off, &["a", "b"]).peek(), Next::Play(t("a")));
+        assert_eq!(queue(Repeat::All, Autoplay::Off, &["a"]).peek(), Next::Play(t("a")));
+        assert_eq!(
+            queue(Repeat::Off, Autoplay::Random, &["a"]).peek(),
+            Next::FetchRelated { mode: Autoplay::Random, played: vec![t("a")] }
+        );
+        assert_eq!(queue(Repeat::Off, Autoplay::Off, &["a"]).peek(), Next::Idle);
         assert_eq!(Queue::default().peek(), Next::Idle);
     }
 
     #[test]
     fn view_lists_current_and_upcoming_with_modes() {
-        let q = queue(Repeat::All, true, &["a", "b"]);
-        assert_eq!(q.view(), "**Queue** (repeat: all, autoplay: on)\nPlaying: A\n1. B");
+        let q = queue(Repeat::All, Autoplay::Artist, &["a", "b"]);
+        assert_eq!(q.view(), "**Queue** (repeat: all, autoplay: artist)\nPlaying: A\n1. B");
+        assert!(Queue::default().view().starts_with("**Queue** (repeat: off, autoplay: off)"));
         assert!(Queue::default().view().ends_with("(idle)"));
     }
 }

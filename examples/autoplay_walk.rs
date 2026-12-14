@@ -6,7 +6,7 @@
 
 use std::{collections::HashSet, fmt::Write};
 
-use ddj::source;
+use ddj::{player::Autoplay, source};
 
 const SEEDS: [&str; 4] =
     ["never gonna give you up", "daft punk one more time", "billie eilish bad guy", "queen bohemian rhapsody"];
@@ -16,7 +16,7 @@ async fn walk(seed: &str, steps: usize) -> (String, usize) {
     let mut played = vec![t.clone()];
     let (mut out, mut repeats) = (format!("\n# {seed}\n  0 {} {}\n", t.id, t.title), 0);
     for i in 1..=steps {
-        let Some(next) = source::related(&played).await else {
+        let Some(next) = source::related(Autoplay::Random, &played).await else {
             let _ = writeln!(out, "  {i} (nothing related)");
             break;
         };
