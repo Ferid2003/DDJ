@@ -42,29 +42,37 @@ pub async fn related(played: &[Track]) -> Option<Track> {
 
 /// Neither the same video nor another upload of the same song.
 fn is_new(t: &Track, played: &[Track]) -> bool {
-    let words = song(&t.title);
-    played.iter().all(|p| p.id != t.id && !same_song(&words, &song(&p.title)))
+    let (ours, all) = (song(&t.title), words(&t.title));
+    played.iter().all(|p| p.id != t.id && !same_song(&ours, &words(&p.title)) && !same_song(&song(&p.title), &all))
 }
 
-/// One title's words contain the other's: "bury a friend" is "Billie Eilish - bury a friend (Live 2019)".
+/// Every word of one title's song is in the other title: "bury a friend" is "Billie Eilish - bury a friend (Live
+/// 2019)", and "Queen - We Will Rock You" is "WE WILL ROCK YOU - QUEEN ROCK MONTREAL 1981".
 // ponytail: title heuristic. It misses re-uploads with extra words on both sides and skips a different song
 // whose words contain a played one's, both cheap with 24 candidates. Compare durations if either bites.
-fn same_song(a: &HashSet<String>, b: &HashSet<String>) -> bool {
-    let (small, big) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    !small.is_empty() && small.is_subset(big)
+fn same_song(song: &HashSet<String>, title: &HashSet<String>) -> bool {
+    !song.is_empty() && song.is_subset(title)
 }
 
-/// The song's words: the title after "Artist - ", without bracketed parts, numbers, or words every upload adds.
+/// The song's words: the title after "Artist - ".
 /// Dropping the artist matches covers and live takes ("David Gilmour - High Hopes" is "Pink Floyd - High Hopes").
 fn song(title: &str) -> HashSet<String> {
-    let title = [" - ", " – "].iter().find_map(|d| title.split_once(d)).map_or(title, |(_, song)| song);
+    words(split(title).map_or(title, |(_, song)| song))
+}
+
+fn split(title: &str) -> Option<(&str, &str)> {
+    [" - ", " – "].iter().find_map(|d| title.split_once(d))
+}
+
+/// Lowercase words outside brackets, without numbers or words every upload adds, in order.
+fn words<C: FromIterator<String>>(text: &str) -> C {
     const NOISE: [&str; 17] = [
         "official", "video", "music", "audio", "lyrics", "lyric", "live", "hd", "4k", "remastered", "remaster",
         "full", "ft", "feat", "by", "version", "vertical",
     ];
     let mut depth = 0u32;
     let mut kept = String::new();
-    for c in title.chars() {
+    for c in text.chars() {
         match c {
             '(' | '[' => depth += 1,
             ')' | ']' => depth = depth.saturating_sub(1),
@@ -159,6 +167,7 @@ mod tests {
             ("Scorpions - Wind Of Change (Official Music Video)", "Wind of Change (LYRICS) by Scorpions ♪"),
             ("Scorpions - Holiday", "Holiday (lyrics) by Scorpions ♪"),
             ("Pink Floyd - High Hopes (PULSE Restored & Re-Edited)", "David Gilmour - High Hopes (Live At Pompeii)"),
+            ("Queen - We Will Rock You (Live Aid 1985)", "WE WILL ROCK YOU - QUEEN ROCK MONTREAL 1981"),
         ];
         for (played, next) in same {
             assert!(!is_new(&t("b", next), &[t("a", played)]), "{next:?} should repeat {played:?}");
