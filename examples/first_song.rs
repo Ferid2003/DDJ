@@ -59,12 +59,16 @@ impl EventHandler for Handler {
     }
 }
 
-struct Recorder(&'static str, UnboundedSender<(&'static str, f64)>);
+struct Recorder(&'static str, UnboundedSender<(&'static str, f64, String)>);
 
 #[async_trait]
 impl VoiceEventHandler for Recorder {
-    async fn act(&self, _: &EventContext<'_>) -> Option<Event> {
-        let _ = self.1.send((self.0, now()));
+    async fn act(&self, ctx: &EventContext<'_>) -> Option<Event> {
+        let detail = match ctx {
+            EventContext::Track(tracks) => tracks.iter().map(|(state, _)| format!("{:?}", state.playing)).collect(),
+            _ => String::new(),
+        };
+        let _ = self.1.send((self.0, now(), detail));
         None
     }
 }
@@ -182,17 +186,17 @@ async fn main() {
         let mut run = Run { replied: now() - t0, ..Run::default() };
         println!("    reply  {:5.2}  {reply}", run.replied);
         let outcome = timeout(PER_QUERY, async {
-            while let Some((kind, at)) = events.recv().await {
+            while let Some((kind, at, detail)) = events.recv().await {
                 match kind {
                     "joined" => run.joined = Some(at - t0),
                     "playable" => return Ok(at - t0),
-                    _ => return Err("track errored"),
+                    _ => return Err(format!("track errored: {detail}")),
                 }
             }
-            Err("event channel closed")
+            Err("event channel closed".into())
         })
         .await
-        .unwrap_or(Err("no Playable within 60 s"));
+        .unwrap_or_else(|_| Err("no Playable within 60 s".into()));
         let end = now();
         run.ytdlp = ytdlp_runs(t0, end);
         if let Some(j) = run.joined {
