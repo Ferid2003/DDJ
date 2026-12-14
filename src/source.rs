@@ -2,6 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     hash::{BuildHasher, Hasher, RandomState},
     sync::{LazyLock, Mutex},
+    time::Duration,
 };
 
 use serde_json::Value;
@@ -26,19 +27,49 @@ pub struct Track {
 
 static HTTP: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
 
-/// A search term or a URL, resolved to its first track.
+/// A URL's video, or the first of a search's top 10 that is the Deezer record of the song searched for, else the
+/// first: the top result is often the music video, whose skits or longer cut are not the record.
 pub async fn resolve(query: &str) -> Option<Track> {
-    // The `ytsearch1:` prefix also keeps a query starting with `-` from being read as a yt-dlp flag.
-    let target = if query.starts_with("https://") || query.starts_with("http://") {
-        query.to_owned()
-    } else {
-        format!("ytsearch1:{query}")
-    };
-    let j = ytdlp(&["--no-playlist", "--flat-playlist", &target]).await?;
-    match j["entries"].as_array() {
-        Some(entries) => track(entries.first()?),
-        None => track(&j),
+    if query.starts_with("https://") || query.starts_with("http://") {
+        let j = ytdlp(&["--no-playlist", "--flat-playlist", query]).await?;
+        return match j["entries"].as_array() {
+            Some(entries) => track(entries.first()?),
+            None => track(&j),
+        };
     }
+    // Deezer answers in under 1 s while yt-dlp searches for 1.6 s; the timeout keeps a slow Deezer off /play.
+    let deezer = tokio::time::timeout(Duration::from_secs(2), search_deezer(query));
+    let (found, d) = tokio::join!(search(query), deezer);
+    let record = d.ok().flatten().and_then(|d| found.iter().position(|t| is_record(t, &d)));
+    found.into_iter().nth(record.unwrap_or(0))
+}
+
+/// YouTube's top 10 for a search, which cost the same single request as the top 1.
+async fn search(query: &str) -> Vec<Track> {
+    // The `ytsearch10:` prefix also keeps a query starting with `-` from being read as a yt-dlp flag.
+    let Some(j) = ytdlp(&["--flat-playlist", &format!("ytsearch10:{query}")]).await else { return vec![] };
+    j["entries"].as_array().map_or(&[][..], Vec::as_slice).iter().filter_map(track).collect()
+}
+
+/// `t` is an upload of `d`'s song: by its artist and named after it.
+fn of_song(t: &Track, d: &Deezer) -> bool {
+    main_artist(&t.artist) == main_artist(&d.artist) && same_song(&words(&d.title), &words(&t.title))
+}
+
+/// `t` is `d`'s record: an upload of its song as long as the record, give or take `SAME_LENGTH`.
+fn is_record(t: &Track, d: &Deezer) -> bool {
+    of_song(t, d) && t.secs.is_some_and(|s| s.abs_diff(d.secs) <= SAME_LENGTH)
+}
+
+/// The record of `t`'s song when `t` is another cut of it, such as a music video with a skit or a remix. Keeps `t`
+/// when Deezer matched another song (a cover, a karaoke take) or YouTube's top 10 has no record.
+async fn record(t: Track, played: &[Track]) -> Track {
+    let Some(d) = deezer(&t).await else { return t };
+    if !of_song(&t, &d) || is_record(&t, &d) {
+        return t;
+    }
+    let found = search(&format!("{} {}", d.artist, d.title)).await;
+    found.into_iter().find(|r| is_record(r, &d) && is_new(r, played)).unwrap_or(t)
 }
 
 /// A song for autoplay to play after `played`, never one of them. `played` must end with the song that just ended.
@@ -46,8 +77,14 @@ pub async fn resolve(query: &str) -> Option<Track> {
 /// - Genre: with the last song's Deezer genre, from the Mix of the last song, else of the two before it.
 /// - Random: any song whose artist none of the last `RECENT` songs had, from the same Mixes as Genre.
 ///
-/// Each pick shares the last song's artist or genre, so a whole session stays on the first one.
+/// Each pick shares the last song's artist or genre, so a whole session stays on the first one. It plays the
+/// song's record, not a Mix's music video cut.
 pub async fn related(mode: Autoplay, played: &[Track]) -> Option<Track> {
+    let t = pick(mode, played).await?;
+    Some(record(t, played).await)
+}
+
+async fn pick(mode: Autoplay, played: &[Track]) -> Option<Track> {
     let last = played.last()?;
     match mode {
         Autoplay::Off => None,
@@ -230,7 +267,7 @@ async fn get(url: &str) -> Option<Value> {
         if v["error"]["code"] != 4 {
             return Some(v);
         }
-        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
     tracing::warn!("deezer quota exceeded: {url}");
     None
@@ -390,6 +427,19 @@ mod tests {
         // Artist 0 is eleven songs back.
         assert!(new_artist(&t("x", "Artist 0 - Another"), &played));
         assert!(new_artist(&t("x", "Somebody New - Another"), &played));
+    }
+
+    #[test]
+    fn the_record_is_an_upload_by_its_artist_named_after_it_and_as_long() {
+        let d = Deezer { artist: "Michael Jackson".into(), title: "Thriller".into(), genre: "Pop".into(), secs: 358 };
+        let up = |title, channel, secs| Track { secs: Some(secs), ..by("x", title, channel) };
+        assert!(is_record(&up("Thriller", "Michael Jackson - Topic", 358), &d));
+        assert!(is_record(&up("Michael Jackson - Thriller (Lyrics)", "LyricLandia", 360), &d));
+        // The music video, a cover and another song of the same length.
+        assert!(!is_record(&up("Michael Jackson - Thriller (Official 4K Video)", "Michael Jackson", 822), &d));
+        assert!(!is_record(&up("Sing King - Thriller (Karaoke Version)", "Sing King", 358), &d));
+        assert!(!is_record(&up("Michael Jackson - Beat It", "Michael Jackson", 358), &d));
+        assert!(of_song(&up("Michael Jackson - Thriller (Official 4K Video)", "Michael Jackson", 822), &d));
     }
 
     /// Searches for songs whose music video is not the record (spoken or skit intros and outros, sound effects,
