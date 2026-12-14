@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     hash::{BuildHasher, Hasher, RandomState},
+    process::Stdio,
     sync::{LazyLock, Mutex},
     time::Duration,
 };
@@ -10,7 +11,10 @@ use serenity::async_trait;
 use songbird::input::{
     AudioStream, AudioStreamError, Compose, Input, YoutubeDl, core::io::MediaSource, metadata::YoutubeDlOutput,
 };
-use tokio::process::Command;
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    process::Command,
+};
 
 use crate::player::Autoplay;
 
@@ -353,20 +357,29 @@ const EXTRACTOR_ARGS: [&str; 4] = [
 ];
 
 async fn ytdlp(args: &[&str]) -> Option<Value> {
-    let out = Command::new("yt-dlp")
+    let mut child = Command::new("yt-dlp")
         .args(["-J", "--no-warnings"])
         .args(EXTRACTOR_ARGS)
         .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .output()
-        .await
+        .spawn()
         .inspect_err(|e| tracing::error!("yt-dlp: {e}"))
         .ok()?;
-    if !out.status.success() {
+    // `-J` prints one line, then yt-dlp spends about 0.15 s exiting: use the line without waiting for that.
+    // On failure the line is `null` (or nothing; `{"entries":[null]}` for a playlist), and stderr says why.
+    let mut line = String::new();
+    BufReader::new(child.stdout.take()?).read_line(&mut line).await.ok()?;
+    let j: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+    if j.is_null() || j["entries"].as_array().is_some_and(|e| e.iter().any(Value::is_null)) {
+        let out = child.wait_with_output().await.ok()?;
         tracing::warn!("yt-dlp {args:?}: {}", String::from_utf8_lossy(&out.stderr).trim());
         return None;
     }
-    serde_json::from_slice(&out.stdout).ok()
+    // Not killed: the single-file yt-dlp build cleans up its unpacked copy as it exits.
+    tokio::spawn(async move { child.wait().await });
+    Some(j)
 }
 
 /// The song-length entries (1 to 12 minutes) of a playlist or search, so no long mix or live stream.
