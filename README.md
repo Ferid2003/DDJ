@@ -29,7 +29,7 @@ The bot leaves on its own 60 s after joining an empty call, or 10 s after the la
    DISCORD_TOKEN=...
    ```
 
-`DISCORD_TOKEN` is the only setting. `RUST_LOG` overrides the default log filter `info,davey=warn`.
+`DISCORD_TOKEN` is the only setting. `RUST_LOG` overrides the default log filter `info,davey=warn,stream_lib=error`.
 Slash commands register globally at startup; Discord can take a few minutes to show them the first time.
 
 ## Run with Docker

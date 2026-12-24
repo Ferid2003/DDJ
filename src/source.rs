@@ -286,20 +286,30 @@ fn encode(q: &str) -> String {
         .collect()
 }
 
-/// A track whose yt-dlp lookup already ran, so playing it only opens the stream.
+/// A track's finished yt-dlp lookup, so playing it only opens the stream.
 pub struct Resolved {
     ytdl: YoutubeDl<'static>,
     out: YoutubeDlOutput,
 }
 
+/// What songbird plays: the track's lookup, run when it starts unless it already ran.
+struct Play {
+    url: String,
+    resolved: Option<Resolved>,
+}
+
 #[async_trait]
-impl Compose for Resolved {
+impl Compose for Play {
     fn create(&mut self) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
         Err(AudioStreamError::Unsupported)
     }
 
     async fn create_async(&mut self) -> Result<AudioStream<Box<dyn MediaSource>>, AudioStreamError> {
-        self.ytdl.get_stream(&self.out).await
+        let r = match self.resolved.take() {
+            Some(r) => r,
+            None => video(&self.url).await.ok_or_else(|| AudioStreamError::Fail("yt-dlp lookup failed".into()))?.1,
+        };
+        r.ytdl.get_stream(&r.out).await
     }
 
     fn should_create_async(&self) -> bool {
@@ -324,9 +334,37 @@ pub async fn lookup(t: &Track) -> Option<Resolved> {
     Some(video(&t.url).await?.1)
 }
 
-/// A URL's video (a playlist's first), with the stream songbird's own lookup would pick.
+/// A URL's video (a playlist's first): its best audio file, or its HLS audio when YouTube refuses to serve that file.
+/// YouTube does so for a random part of lookups (a tenth to a half of them, 2026-12-24): the URL serves its first MiB
+/// and answers 403 to the rest. HLS audio of the same videos was always whole.
 async fn video(url: &str) -> Option<(Track, Resolved)> {
-    let j = ytdlp(&["--no-playlist", "--playlist-items", "1", "-f", "ba[abr>0][vcodec=none]/best", url]).await?;
+    let found = stream(url, &["-f", "ba[abr>0][vcodec=none]/best"]).await?;
+    if !refused(&found.1.out).await {
+        return Some(found);
+    }
+    tracing::info!("YouTube refused the audio file of {url}, playing its HLS stream");
+    stream(url, &HLS).await
+}
+
+/// Lookup args for a video's HLS audio. The manifest costs about 1.5 s, so `EXTRACTOR_ARGS` skips it; the later
+/// `youtube:` args replace those.
+// ponytail: songbird's HLS reader buffers the whole song in memory, about 1 MB a minute. Cap it if hours-long mixes
+// ever fall back to HLS on a small container.
+const HLS: [&str; 4] =
+    ["--extractor-args", "youtube:player_client=default,-tv_samsung", "-f", "ba[protocol=m3u8_native]"];
+
+/// YouTube answers 403 to the request songbird opens the stream with. Sends the same one and drops it at its status.
+async fn refused(out: &YoutubeDlOutput) -> bool {
+    let mut req = HTTP.get(&out.url);
+    for (k, v) in out.http_headers.iter().flatten() {
+        req = req.header(k, v);
+    }
+    req.send().await.is_ok_and(|r| r.status() == reqwest::StatusCode::FORBIDDEN)
+}
+
+/// A URL's video, with the stream the `-f` in `args` picks.
+async fn stream(url: &str, args: &[&str]) -> Option<(Track, Resolved)> {
+    let j = ytdlp(&[&["--no-playlist", "--playlist-items", "1"], args, &[url]].concat()).await?;
     let e = match j["entries"].as_array() {
         Some(entries) => entries.first()?,
         None => &j,
@@ -339,15 +377,13 @@ async fn video(url: &str) -> Option<(Track, Resolved)> {
 
 /// Plays `resolved` when the lookup already ran, else looks the track up when it starts.
 pub fn input(track: &Track, resolved: Option<Resolved>) -> Input {
-    match resolved {
-        Some(r) => Input::Lazy(Box::new(r)),
-        None => YoutubeDl::new(HTTP.clone(), track.url.clone()).user_args(EXTRACTOR_ARGS.map(String::from).to_vec()).into(),
-    }
+    Input::Lazy(Box::new(Play { url: track.url.clone(), resolved }))
 }
 
 /// Skips the work a lookup does that playing never uses: the HLS manifest; the `tv_samsung` client newer
-/// yt-dlp adds by default, whose stream URLs need a deno JS challenge solve (about 2 s); and the YouTube
-/// home page a search downloads first (about 1 s), which the search request does not need.
+/// yt-dlp adds by default, whose stream URLs need a deno JS challenge solve (about 2 s) and which YouTube
+/// refuses too (see `video`); and the YouTube home page a search downloads first (about 1 s), which the
+/// search request does not need.
 // ponytail: if YouTube ever serves audio only to tv_samsung, lookups fail; drop `-tv_samsung` then.
 const EXTRACTOR_ARGS: [&str; 4] = [
     "--extractor-args",
@@ -404,6 +440,11 @@ fn track(e: &Value) -> Option<Track> {
 
 #[cfg(test)]
 mod tests {
+    use songbird::input::{
+        LiveInput,
+        codecs::{get_codec_registry, get_probe},
+    };
+
     use super::*;
 
     fn t(id: &str, title: &str) -> Track {
@@ -533,6 +574,64 @@ mod tests {
             println!("{q:<38} | {} | {channel:<20} | {secs:>4}s | deezer {want:>4}s | {verdict:<9} | {}", t.id, t.title);
         }
         assert!(cuts.is_empty(), "plays a video cut for {cuts:?}");
+    }
+
+    /// Songs the bot announced as "Could not play" while YouTube refused some of their audio files.
+    const REFUSED: [&str; 12] = [
+        "s65-ac4rK-A", // Aerosmith - Crazy
+        "5IqkhhSycc4", // R.E.M - Losing My Religion
+        "mZ2BueFde9A", // Scorpions - Wind Of Change
+        "mY9fNwGE7YA", // Sia - Cheap Thrills
+        "QNJL6nfu__Q", // Michael Jackson - They Don't Care About Us
+        "AedRVNqPZgw", // Timbaland - The Way I Are
+        "1-xGerv5FOk", // Alan Walker - Alone
+        "lWA2pjMjpBs", // Rihanna - Diamonds
+        "G_lNBrDJQC8", // Gracie Abrams - That's So True
+        "de7hUHX1oRM", // Bennett Coast - Lifethings
+        "mGL9tToasPc", // Badman
+        "U0pBMy58IIk", // Bennett Coast - Gold 200
+    ];
+
+    #[tokio::test]
+    #[ignore = "runs real yt-dlp against YouTube"]
+    async fn the_hls_stream_plays_to_the_end_of_the_song() {
+        let mut bad = vec![];
+        // Three at a time: YouTube flags an address that sends many lookups at once as a bot.
+        for ids in REFUSED.chunks(3) {
+            let rows: Vec<_> = ids.iter().map(|id| tokio::spawn(hls_secs(id))).collect();
+            for (id, row) in ids.iter().zip(rows) {
+                let (want, got) = row.await.unwrap();
+                println!("{id} | {want:>4}s long | decoded {got:?}");
+                if !got.is_ok_and(|got| (got - f64::from(want)).abs() < 3.0) {
+                    bad.push(id);
+                }
+            }
+        }
+        assert!(bad.is_empty(), "HLS did not play in full: {bad:?}");
+    }
+
+    /// The song's length, and how much of its HLS stream decodes.
+    async fn hls_secs(id: &str) -> (u32, Result<f64, String>) {
+        let url = format!("https://www.youtube.com/watch?v={id}");
+        let Some((t, r)) = stream(&url, &HLS).await else { return (0, Err("lookup".into())) };
+        let secs = t.secs.unwrap_or(0);
+        let playable = input(&t, Some(r)).make_playable_async(get_codec_registry(), get_probe()).await;
+        let mut p = match playable {
+            Ok(Input::Live(LiveInput::Parsed(p), _)) => p,
+            Ok(_) => return (secs, Err("not parsed".into())),
+            Err(e) => return (secs, Err(e.to_string())),
+        };
+        let decoded = tokio::task::spawn_blocking(move || {
+            let (mut secs, mut rate) = (0.0, 0);
+            while let Ok(packet) = p.format.next_packet() {
+                let audio = p.decoder.decode(&packet).map_err(|e| format!("at {secs:.1}s: {e}"))?;
+                rate = audio.spec().rate;
+                secs += audio.frames() as f64 / f64::from(rate);
+            }
+            println!("{:?} {rate} Hz", p.decoder.codec_params().codec);
+            Ok(secs)
+        });
+        (secs, decoded.await.unwrap())
     }
 
     #[tokio::test]
