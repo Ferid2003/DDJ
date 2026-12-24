@@ -83,9 +83,26 @@ async fn record(t: Track, played: &[Track]) -> Track {
 ///
 /// Each pick shares the last song's artist or genre, so a whole session stays on the first one. It plays the
 /// song's record, not a Mix's music video cut.
+///
+/// With nothing `played`, every mode starts from a popular song and follows that one from then on.
 pub async fn related(mode: Autoplay, played: &[Track]) -> Option<Track> {
+    if played.is_empty() {
+        return popular().await;
+    }
     let t = pick(mode, played).await?;
     Some(record(t, played).await)
+}
+
+/// A random song of Deezer's top 100.
+async fn popular() -> Option<Track> {
+    let chart = get("https://api.deezer.com/chart/0/tracks?limit=100").await?;
+    let hit = random(chart["data"].as_array()?)?;
+    resolve(&format!("{} {}", hit["artist"]["name"].as_str()?, hit["title"].as_str()?)).await
+}
+
+/// A fresh random seed per call: random enough to pick a song without a dependency.
+fn random<T>(from: &[T]) -> Option<&T> {
+    from.get(RandomState::new().build_hasher().finish() as usize % from.len().max(1))
 }
 
 async fn pick(mode: Autoplay, played: &[Track]) -> Option<Track> {
@@ -114,10 +131,8 @@ async fn pick(mode: Autoplay, played: &[Track]) -> Option<Track> {
         Autoplay::Random => {
             for seed in played.iter().rev().take(MIXES) {
                 let fresh: Vec<_> = mix(seed, played).await.into_iter().filter(|t| new_artist(t, played)).collect();
-                if !fresh.is_empty() {
-                    // A fresh random seed per call: random enough to pick one of 24 without a dependency.
-                    let i = RandomState::new().build_hasher().finish() as usize % fresh.len();
-                    return fresh.into_iter().nth(i);
+                if let Some(t) = random(&fresh) {
+                    return Some(t.clone());
                 }
             }
             None

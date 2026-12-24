@@ -64,6 +64,7 @@ pub enum End {
 pub enum Next {
     Play(Track),
     /// The queue ran dry with autoplay on: look up a track for `mode` after the last of `played`, and none of them.
+    /// Nothing `played` yet means any popular song.
     FetchRelated { mode: Autoplay, played: Vec<Track> },
     Idle,
 }
@@ -120,8 +121,15 @@ impl Queue {
                 self.current = Some(next.clone());
                 Next::Play(next)
             },
-            None if self.autoplay == Autoplay::Off => Next::Idle,
-            None => Next::FetchRelated { mode: self.autoplay, played: self.played.iter().cloned().collect() },
+            None => self.run_dry(),
+        }
+    }
+
+    /// What comes next with no song left to play.
+    fn run_dry(&self) -> Next {
+        match self.autoplay {
+            Autoplay::Off => Next::Idle,
+            mode => Next::FetchRelated { mode, played: self.played.iter().cloned().collect() },
         }
     }
 
@@ -313,7 +321,16 @@ impl Actor {
                 Some(Cmd::Queue(reply)) => drop(reply.send(self.queue.view())),
                 Some(Cmd::NowPlaying(reply)) => drop(reply.send(self.queue.current().cloned())),
                 Some(Cmd::Repeat(r)) => self.queue.repeat = r,
-                Some(Cmd::Autoplay(mode)) => self.queue.autoplay = mode,
+                Some(Cmd::Autoplay(mode)) => {
+                    self.queue.autoplay = mode;
+                    // With nothing playing, no song's end will ask for the next one.
+                    if self.queue.current().is_none() {
+                        match self.queue.run_dry() {
+                            Next::Idle => self.stop(), // drops a lookup still running
+                            next => self.go(next).await,
+                        }
+                    }
+                },
                 Some(Cmd::TrackEnded { handle, failed }) => {
                     if self.playing.as_ref().is_none_or(|p| p.uuid() != handle.uuid()) {
                         continue;
