@@ -561,4 +561,69 @@ mod tests {
         assert!(Queue::default().view().starts_with("**Queue** (repeat: off, autoplay: off)"));
         assert!(Queue::default().view().ends_with("(idle)"));
     }
+
+    /// What an idle player plays within 40 s of `/autoplay mode`, after `last` played and was skipped.
+    /// The call is never connected, so this needs no Discord.
+    async fn autoplay_from_idle(last: Option<Track>, mode: Autoplay) -> Option<Track> {
+        // Announcements go to a closed local port.
+        let http = serenity::all::HttpBuilder::new("").proxy("http://127.0.0.1:9").ratelimiter_disabled(true).build();
+        let (tx, rx) = mpsc::channel(32);
+        let actor = Actor {
+            queue: Queue::default(),
+            call: Arc::new(Mutex::new(Call::standalone(GuildId::new(1), serenity::all::UserId::new(1)))),
+            playing: None,
+            ahead: None,
+            epoch: 0,
+            text: ChannelId::new(1),
+            http: Arc::new(http),
+            tx: tx.clone(),
+        };
+        tokio::spawn(actor.run(rx, 1));
+        let player = PlayerHandle(tx);
+        if let Some(t) = last {
+            player.ask(|reply| Cmd::Enqueue(t, None, reply)).await;
+            player.send(Cmd::Skip).await;
+        }
+        assert_eq!(player.ask(Cmd::NowPlaying).await, Some(None), "not idle");
+        player.send(Cmd::Autoplay(mode)).await;
+        let mut playing = None;
+        for _ in 0..80 {
+            playing = player.ask(Cmd::NowPlaying).await.flatten();
+            if playing.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        player.send(Cmd::Stop).await;
+        playing
+    }
+
+    #[tokio::test]
+    #[ignore = "runs real yt-dlp against YouTube and Deezer"]
+    async fn autoplay_starts_a_song_when_nothing_is_playing() {
+        let queen = Track { artist: "Queen".into(), title: "Queen - Bohemian Rhapsody".into(), ..t("fJ9rUzIMcZQ") };
+        let mut rows = vec![];
+        for last in [None, Some(queen)] {
+            for mode in [Autoplay::Artist, Autoplay::Genre, Autoplay::Random] {
+                rows.push((last.clone(), mode, tokio::spawn(autoplay_from_idle(last.clone(), mode))));
+            }
+        }
+        let mut silent = vec![];
+        for (last, mode, row) in rows {
+            let got = row.await.unwrap();
+            let after = last.as_ref().map_or("nothing", |t| &t.title);
+            println!("{mode:?} after {after}: {:?}", got.as_ref().map(|t| &t.title));
+            match (got, &last) {
+                (None, _) => silent.push((mode, after.to_owned())),
+                (Some(got), Some(last)) => {
+                    assert_ne!(got.id, last.id);
+                    if mode == Autoplay::Artist {
+                        assert_eq!(source::main_artist(&got.artist), "queen");
+                    }
+                },
+                (Some(_), None) => {},
+            }
+        }
+        assert!(silent.is_empty(), "nothing played: {silent:?}");
+    }
 }
