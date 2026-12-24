@@ -1,6 +1,6 @@
 // Playback check without Discord: for each query, the first-song lookup (`source::fetch`), then what songbird's
 // driver does before a track is Playable (open the stream, probe it), then 5 s of decoded audio, then the
-// look-ahead lookup (`source::lookup`) of the same track.
+// look-ahead lookup (`source::lookup`) of the same track and the lookup a track without one runs when it starts.
 // Run: cargo run --release --example playable -- QUERY_OR_URL...   Exit 0 if every query played.
 use std::{env, process::ExitCode, time::Instant};
 
@@ -12,7 +12,7 @@ use songbird::input::{
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt().with_env_filter("warn").init();
+    tracing_subscriber::fmt().with_env_filter("warn,ddj=info,stream_lib=error").init();
     let mut failed = 0;
     for q in env::args().skip(1) {
         let start = Instant::now();
@@ -42,13 +42,14 @@ async fn main() -> ExitCode {
             Ok(_) => Err("not parsed".into()),
             Err(e) => Err(e.to_string()),
         };
-        let ahead = source::lookup(&track).await.is_some();
+        let ahead = source::lookup(&track).await.is_some()
+            && source::input(&track, None).make_playable_async(get_codec_registry(), get_probe()).await.is_ok();
         println!("{q}\n    {} ({})", track.title, track.url);
         println!("    lookup {looked:.2}s, playable {playable:.2}s (open {:.2}s)", playable - looked);
         match decoded {
-            Ok(audio) if ahead => println!("    decoded {audio:.1}s of audio; look-ahead lookup ok"),
+            Ok(audio) if ahead => println!("    decoded {audio:.1}s of audio; look-ahead and start-time lookups ok"),
             Ok(_) => {
-                println!("    FAILED: look-ahead lookup");
+                println!("    FAILED: look-ahead or start-time lookup");
                 failed += 1;
             },
             Err(e) => {
