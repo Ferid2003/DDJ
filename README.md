@@ -9,7 +9,7 @@ A small Discord music bot. It plays YouTube (or anything yt-dlp can read) into a
 | `/queue` | Current song, the next ten, repeat and autoplay modes. |
 | `/np` | The song playing now. |
 | `/repeat <off\|one\|all>` | Repeat nothing, the current song, or the whole queue. |
-| `/autoplay <off\|artist\|genre\|random>` | When the queue runs out, keep playing songs: by the last song's artist, of its genre (as Deezer files the song's album), or from its YouTube Mix by an artist not heard in the last 10 songs. Never a song already played this session. |
+| `/autoplay <off\|artist\|genre\|random>` | When the queue runs out, keep playing songs: by the last song's artist, of its genre (as Deezer files the song's album), or from its YouTube Mix by an artist not heard in the last 10 songs. Never a song already played this session. With nothing playing, it starts right away: after the last song, or from a random song of Deezer's top 100 when none has played (the bot joins your voice channel if it is in none). |
 | `/stop` | Clear the queue and leave. |
 
 The bot leaves on its own 60 s after joining an empty call, or 10 s after the last person leaves.

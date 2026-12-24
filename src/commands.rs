@@ -21,12 +21,7 @@ pub fn all() -> Vec<poise::Command<Data, Error>> {
 #[poise::command(slash_command, guild_only)]
 async fn play(ctx: Ctx<'_>, #[description = "Search terms or a URL"] query: String) -> Result<(), Error> {
     let guild = ctx.guild_id().ok_or("guild only")?;
-    let author = ctx.author().id;
-    let voice = ctx.guild().and_then(|g| g.voice_states.get(&author).and_then(|v| v.channel_id));
-    let Some(voice) = voice else {
-        ctx.say("Join a voice channel first.").await?;
-        return Ok(());
-    };
+    let Some(voice) = caller_voice(ctx).await? else { return Ok(()) };
     let work = play_query(&ctx.data().players, ctx.serenity_context(), guild, voice, ctx.channel_id(), &query);
     let (deferred, reply) = tokio::join!(ctx.defer(), work);
     deferred?;
@@ -118,6 +113,16 @@ async fn repeat(ctx: Ctx<'_>, mode: Repeat) -> Result<(), Error> {
 /// When the queue runs out, play songs by the same artist, of the same genre, or at random
 #[poise::command(slash_command, guild_only)]
 async fn autoplay(ctx: Ctx<'_>, mode: Autoplay) -> Result<(), Error> {
+    let guild = ctx.guild_id().ok_or("guild only")?;
+    let players = &ctx.data().players;
+    if mode != Autoplay::Off && players.get(guild).await.is_none() {
+        let Some(voice) = caller_voice(ctx).await? else { return Ok(()) };
+        ctx.defer().await?;
+        if let Err(msg) = players.get_or_spawn(ctx.serenity_context(), guild, voice, ctx.channel_id()).await {
+            ctx.say(msg).await?;
+            return Ok(());
+        }
+    }
     if let Some(p) = player(ctx).await? {
         p.send(Cmd::Autoplay(mode)).await;
         ctx.say(format!("Autoplay: {}", mode.name())).await?;
@@ -133,6 +138,16 @@ async fn stop(ctx: Ctx<'_>) -> Result<(), Error> {
         ctx.say("Stopped.").await?;
     }
     Ok(())
+}
+
+/// The caller's voice channel, after replying "Join a voice channel first." when they are in none.
+async fn caller_voice(ctx: Ctx<'_>) -> Result<Option<ChannelId>, Error> {
+    let author = ctx.author().id;
+    let voice = ctx.guild().and_then(|g| g.voice_states.get(&author).and_then(|v| v.channel_id));
+    if voice.is_none() {
+        ctx.say("Join a voice channel first.").await?;
+    }
+    Ok(voice)
 }
 
 /// The guild's player, after replying "Nothing playing." when there is none.
