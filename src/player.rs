@@ -625,7 +625,7 @@ mod tests {
                 rows.push((last.clone(), mode, tokio::spawn(autoplay_from_idle(last.clone(), mode))));
             }
         }
-        let mut silent = vec![];
+        let (mut silent, mut foreign) = (vec![], vec![]);
         for (last, mode, row) in rows {
             let got = row.await.unwrap();
             let after = last.as_ref().map_or("nothing", |t| &t.title);
@@ -638,9 +638,13 @@ mod tests {
                         assert_eq!(source::main_artist(&got.artist), "queen");
                     }
                 },
-                (Some(_), None) => {},
+                (Some(got), None) =>
+                    if !source::english(&got.artist, &got.title).await {
+                        foreign.push(got.title);
+                    },
             }
         }
         assert!(silent.is_empty(), "nothing played: {silent:?}");
+        assert!(foreign.is_empty(), "not in English: {foreign:?}");
     }
 }

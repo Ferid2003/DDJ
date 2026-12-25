@@ -77,39 +77,60 @@ async fn record(t: Track, played: &[Track]) -> Track {
 }
 
 /// A song for autoplay to play after `played`, never one of them. `played` must end with the song that just ended.
-/// - Artist: by the last song's artist, from its YouTube Mix, else from a search for the artist.
-/// - Genre: with the last song's Deezer genre, from the Mix of the last song, else of the two before it.
-/// - Random: any song whose artist none of the last `RECENT` songs had, from the same Mixes as Genre.
+/// - Artist: by the last song's artist, in any language, from its YouTube Mix, else from a search for the artist.
+/// - Genre: with the most common Deezer genre among the played songs, from the Mixes of songs that have it.
+/// - Random: any song whose artist none of the last `RECENT` songs had, from the Mixes of any played songs.
 ///
-/// Each pick shares the last song's artist or genre, so a whole session stays on the first one. It plays the
-/// song's record, not a Mix's music video cut.
+/// Genre and Random pick songs in English, and draw on the whole session, so one foreign song does not start a chain
+/// of them. When the Mixes have no such song, they play one of Deezer's chart, of the genre if it has any.
+/// The pick is the song's record, not a Mix's music video cut.
 ///
-/// With nothing `played`, every mode starts from a popular song and follows that one from then on.
+/// With nothing `played`, every mode starts from a popular song in English.
 pub async fn related(mode: Autoplay, played: &[Track]) -> Option<Track> {
     if played.is_empty() {
-        return popular().await;
+        return popular(ANY_GENRE, played).await;
     }
     let t = pick(mode, played).await?;
     Some(record(t, played).await)
 }
 
-/// A random song of Deezer's top 100.
-async fn popular() -> Option<Track> {
-    let chart = get("https://api.deezer.com/chart/0/tracks?limit=100").await?;
-    let hit = random(chart["data"].as_array()?)?;
-    resolve(&format!("{} {}", hit["artist"]["name"].as_str()?, hit["title"].as_str()?)).await
+/// Deezer's id for all genres.
+const ANY_GENRE: u64 = 0;
+
+/// A random song in English of Deezer's top 100 of a genre, new to `played`. Deezer ranks by the caller's country, so
+/// the chart is only partly in English.
+async fn popular(genre: u64, played: &[Track]) -> Option<Track> {
+    let chart = get(&format!("https://api.deezer.com/chart/{genre}/tracks?limit=100")).await?;
+    for hit in shuffled(chart["data"].as_array()?.clone()) {
+        let (Some(artist), Some(title)) = (hit["artist"]["name"].as_str(), hit["title"].as_str()) else { continue };
+        if !english(artist, title).await {
+            continue;
+        }
+        let Some(t) = resolve(&format!("{artist} {title}")).await else { continue };
+        // YouTube may answer with another song or an instrumental cover, so the upload has to be in English too.
+        let fits = is_new(&t, played) && new_artist(&t, played) && in_genre(&t, genre).await;
+        if fits && english(&t.artist, &t.title).await {
+            return Some(t);
+        }
+    }
+    None
 }
 
-/// A fresh random seed per call: random enough to pick a song without a dependency.
-fn random<T>(from: &[T]) -> Option<&T> {
-    from.get(RandomState::new().build_hasher().finish() as usize % from.len().max(1))
+async fn in_genre(t: &Track, genre: u64) -> bool {
+    genre == ANY_GENRE || deezer(t).await.is_some_and(|d| d.genre_id == genre)
+}
+
+/// Random enough to pick songs without a dependency.
+fn shuffled<T>(mut from: Vec<T>) -> Vec<T> {
+    from.sort_by_cached_key(|_| RandomState::new().build_hasher().finish());
+    from
 }
 
 async fn pick(mode: Autoplay, played: &[Track]) -> Option<Track> {
-    let last = played.last()?;
     match mode {
         Autoplay::Off => None,
         Autoplay::Artist => {
+            let last = played.last()?;
             let by = |t: &Track| main_artist(&t.artist) == main_artist(&last.artist);
             if let Some(t) = mix(last, played).await.into_iter().find(by) {
                 return Some(t);
@@ -118,30 +139,73 @@ async fn pick(mode: Autoplay, played: &[Track]) -> Option<Track> {
             songs(&[&search]).await.into_iter().find(|t| by(t) && is_new(t, played))
         },
         Autoplay::Genre => {
-            let want = deezer(last).await?.genre;
-            for seed in played.iter().rev().take(MIXES) {
-                for t in mix(seed, played).await {
-                    if deezer(&t).await.is_some_and(|d| d.genre == want) {
-                        return Some(t);
-                    }
+            let mut genres = vec![];
+            for t in session(played).into_iter().take(SAMPLE) {
+                if let Some(d) = deezer(&t).await {
+                    genres.push((t, d.genre_id));
                 }
             }
-            None
+            let genre = most_common(genres.iter().map(|(_, g)| *g)).unwrap_or(ANY_GENRE);
+            let seeds = genres.into_iter().filter(|(_, g)| *g == genre).map(|(t, _)| t).collect();
+            if let Some(t) = from_mixes(seeds, genre, played).await {
+                return Some(t);
+            }
+            if let Some(t) = popular(genre, played).await {
+                return Some(t);
+            }
+            popular(ANY_GENRE, played).await
         },
         Autoplay::Random => {
-            for seed in played.iter().rev().take(MIXES) {
-                let fresh: Vec<_> = mix(seed, played).await.into_iter().filter(|t| new_artist(t, played)).collect();
-                if let Some(t) = random(&fresh) {
-                    return Some(t.clone());
-                }
+            if let Some(t) = from_mixes(session(played), ANY_GENRE, played).await {
+                return Some(t);
             }
-            None
+            popular(ANY_GENRE, played).await
         },
     }
 }
 
-/// Played songs whose Mixes Genre and Random mode look through, newest first, before giving up.
+/// Played songs Genre mode takes the genre from. Deezer allows 50 requests per 5 s, and a song costs two.
+const SAMPLE: usize = 20;
+
+/// The different played songs in random order, so a few of them stand for the whole session.
+fn session(played: &[Track]) -> Vec<Track> {
+    let mut seen = HashSet::new();
+    shuffled(played.iter().filter(|t| seen.insert(&t.id)).cloned().collect())
+}
+
+fn most_common(of: impl Iterator<Item = u64>) -> Option<u64> {
+    let mut counts = HashMap::new();
+    of.for_each(|g| *counts.entry(g).or_insert(0) += 1);
+    counts.into_iter().max_by_key(|&(_, n)| n).map(|(g, _)| g)
+}
+
+/// Seeds whose Mixes Genre and Random mode look through before they turn to the chart.
 const MIXES: usize = 3;
+
+/// Songs not in English after which a Mix is given up. LRCLIB allows bursts of about 20 requests, so `MIXES` foreign
+/// Mixes fit in one.
+const FOREIGN: usize = 5;
+
+/// A song in English from the Mixes of the first `MIXES` seeds: of `genre`, or for any genre by a new artist.
+async fn from_mixes(seeds: Vec<Track>, genre: u64, played: &[Track]) -> Option<Track> {
+    for seed in seeds.iter().take(MIXES) {
+        let mut foreign = 0;
+        for t in shuffled(mix(seed, played).await) {
+            if genre == ANY_GENRE && !new_artist(&t, played) {
+                continue;
+            }
+            if !english(&t.artist, &t.title).await {
+                foreign += 1;
+                if foreign == FOREIGN {
+                    break;
+                }
+            } else if in_genre(&t, genre).await {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
 
 /// The songs of `seed`'s YouTube Mix that `played` has not had.
 async fn mix(seed: &Track, played: &[Track]) -> Vec<Track> {
@@ -244,6 +308,7 @@ pub struct Deezer {
     pub title: String,
     /// The primary genre of the album the song is on, as Deezer files it: "Rock", "Pop", "Electro".
     pub genre: String,
+    pub genre_id: u64,
     /// The record's length.
     pub secs: u32,
 }
@@ -262,18 +327,25 @@ pub async fn deezer(t: &Track) -> Option<Deezer> {
 }
 
 async fn lookup_deezer(t: &Track) -> Option<Deezer> {
-    let song: Vec<String> = words(split(&t.title).map_or(t.title.as_str(), |(_, s)| s));
-    search_deezer(&format!("{} {}", t.artist, song.join(" "))).await
+    search_deezer(&terms(&t.artist, &t.title)).await
+}
+
+/// What to search a song database for: the artist and the title's words, in order.
+fn terms(artist: &str, title: &str) -> String {
+    let song: Vec<String> = words(split(title).map_or(title, |(_, s)| s));
+    format!("{artist} {}", song.join(" "))
 }
 
 /// Deezer's best match for a search, such as "queen bohemian rhapsody".
 pub async fn search_deezer(q: &str) -> Option<Deezer> {
     let hit = &get(&format!("https://api.deezer.com/search?limit=1&q={}", encode(q))).await?["data"][0];
     let album = get(&format!("https://api.deezer.com/album/{}", hit["album"]["id"].as_u64()?)).await?;
+    let genre = &album["genres"]["data"][0];
     Some(Deezer {
         artist: hit["artist"]["name"].as_str()?.to_owned(),
         title: hit["title"].as_str()?.to_owned(),
-        genre: album["genres"]["data"][0]["name"].as_str()?.to_owned(),
+        genre: genre["name"].as_str()?.to_owned(),
+        genre_id: genre["id"].as_u64()?,
         secs: hit["duration"].as_u64()? as u32,
     })
 }
@@ -290,6 +362,63 @@ async fn get(url: &str) -> Option<Value> {
     }
     tracing::warn!("deezer quota exceeded: {url}");
     None
+}
+
+/// The song is sung in English, going by its lyrics on LRCLIB, which is free and keyless. A title does not tell:
+/// Marwa Loud's "Bad Boy" is French. A song without lyrics there, such as an instrumental, does not count as English.
+/// Only when LRCLIB does not answer does an ASCII artist and title count, so autoplay still finds songs.
+pub async fn english(artist: &str, title: &str) -> bool {
+    // ponytail: never evicted, about 100 bytes a song. Cap it if a bot ever runs autoplay for weeks.
+    static FOUND: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Mutex::default);
+    let q = terms(artist, title);
+    if let Some(&known) = FOUND.lock().unwrap().get(&q) {
+        return known;
+    }
+    let Some(lyrics) = lyrics(&q).await else { return artist.is_ascii() && title.is_ascii() };
+    let known = english_text(&lyrics);
+    FOUND.lock().unwrap().insert(q, known);
+    known
+}
+
+/// The lyrics of LRCLIB's best matches, empty when it has none. Several, so that one mislabeled upload does not decide.
+async fn lyrics(q: &str) -> Option<String> {
+    let url = format!("https://lrclib.net/api/search?q={}", encode(q));
+    for _ in 0..4 {
+        let req = HTTP.get(&url).header("User-Agent", "music-bot/1.0").timeout(Duration::from_secs(10));
+        let res = req.send().await.inspect_err(|e| tracing::warn!("lrclib: {e}")).ok()?;
+        // About 45 to 90 requests a minute, in bursts of up to 20.
+        if res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let wait = res.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(1);
+            tokio::time::sleep(Duration::from_secs(wait) + Duration::from_millis(300)).await;
+            continue;
+        }
+        let hits: Vec<Value> = serde_json::from_slice(&res.bytes().await.ok()?).ok()?;
+        let found: Vec<_> = hits.iter().filter_map(|h| h["plainLyrics"].as_str()).take(5).collect();
+        return Some(found.join("\n"));
+    }
+    tracing::warn!("lrclib rate limit exceeded: {q}");
+    None
+}
+
+/// More than a twelfth of the words are common English ones, not counting one for each word with a non-ASCII letter.
+/// A repetitive English song like "One More Time" has about 11 % common words, and a Turkish or Spanish one under 4 %.
+/// The Russian "Kosandra" has 18 % from its English hook, so words in other alphabets count against it (2026-12-25).
+fn english_text(text: &str) -> bool {
+    // None of these is also a common word in another language, as "me", "in" and "no" are.
+    const COMMON: [&str; 48] = [
+        "the", "you", "and", "to", "it", "my", "that", "of", "your", "is", "i'm", "don't", "for", "be", "all", "but",
+        "with", "this", "what", "just", "it's", "when", "i", "was", "have", "are", "can't", "we", "know", "we're",
+        "you're", "they", "she", "her", "his", "like", "never", "there", "if", "at", "i'll", "i've", "how", "from",
+        "want", "gonna", "ain't", "would",
+    ];
+    let text = text.to_lowercase().replace('’', "'");
+    let (mut all, mut common, mut foreign) = (0, 0, 0);
+    for w in text.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()) {
+        all += 1;
+        common += usize::from(COMMON.contains(&w));
+        foreign += usize::from(!w.is_ascii());
+    }
+    common > foreign + all / 12
 }
 
 fn encode(q: &str) -> String {
@@ -534,7 +663,8 @@ mod tests {
 
     #[test]
     fn the_record_is_an_upload_by_its_artist_named_after_it_and_as_long() {
-        let d = Deezer { artist: "Michael Jackson".into(), title: "Thriller".into(), genre: "Pop".into(), secs: 358 };
+        let (artist, title, genre) = ("Michael Jackson".into(), "Thriller".into(), "Pop".into());
+        let d = Deezer { artist, title, genre, genre_id: 132, secs: 358 };
         let up = |title, channel, secs| Track { secs: Some(secs), ..by("x", title, channel) };
         assert!(is_record(&up("Thriller", "Michael Jackson - Topic", 358), &d));
         assert!(is_record(&up("Michael Jackson - Thriller (Lyrics)", "LyricLandia", 360), &d));
@@ -543,6 +673,56 @@ mod tests {
         assert!(!is_record(&up("Sing King - Thriller (Karaoke Version)", "Sing King", 358), &d));
         assert!(!is_record(&up("Michael Jackson - Beat It", "Michael Jackson", 358), &d));
         assert!(of_song(&up("Michael Jackson - Thriller (Official 4K Video)", "Michael Jackson", 822), &d));
+    }
+
+    #[test]
+    fn a_text_is_english_by_its_common_words() {
+        for text in ["I'm not sure that you know what it is", "we walked to the river and it was cold", "Don’t wait for the rain"] {
+            assert!(english_text(text), "{text}");
+        }
+        let other = [
+            "bu gece yine seni bekliyorum",
+            "no me digas que ya no me quieres",
+            "ich will in die Stadt und du bist so weit",
+            "я не знаю где ты, my baby",
+            "je ne sais pas où tu es",
+            "",
+        ];
+        for text in other {
+            assert!(!english_text(text), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "asks LRCLIB"]
+    async fn a_song_is_english_by_its_lyrics() {
+        // European acts and repetitive lyrics, then foreign songs, some with English titles, and songs without lyrics.
+        let songs = [
+            (true, "ABBA", "Dancing Queen"),
+            (true, "Scorpions", "Wind Of Change"),
+            (true, "Daft Punk", "One More Time"),
+            (true, "Shakira", "Hips Don't Lie"),
+            (true, "a-ha", "Take On Me"),
+            (false, "Marwa Loud", "Bad Boy"),
+            (false, "ALIZADE & BEGE", "24/7"),
+            (false, "Miyagi & Andy Panda", "Kosandra"),
+            (false, "Burry Soprano", "Mary Jane"),
+            (false, "Tarkan", "Simarik"),
+            (false, "Luis Fonsi", "Despacito"),
+            (false, "BTS", "Spring Day"),
+            (false, "Isi 98", "Sürət 120"),
+            (false, "Megi Gogitidze", "Mikvarxar Metki"),
+            (false, "Hans Zimmer", "Time"),
+        ];
+        let mut wrong = vec![];
+        for (want, artist, title) in songs {
+            let got = english(artist, title).await;
+            println!("{artist} - {title}: {}", if got { "English" } else { "other" });
+            if got != want {
+                wrong.push(title);
+            }
+        }
+        assert!(wrong.is_empty(), "wrong language: {wrong:?}");
     }
 
     /// Searches for songs whose music video is not the record (spoken or skit intros and outros, sound effects,
