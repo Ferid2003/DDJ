@@ -262,8 +262,13 @@ pub async fn deezer(t: &Track) -> Option<Deezer> {
 }
 
 async fn lookup_deezer(t: &Track) -> Option<Deezer> {
-    let song: Vec<String> = words(split(&t.title).map_or(t.title.as_str(), |(_, s)| s));
-    search_deezer(&format!("{} {}", t.artist, song.join(" "))).await
+    search_deezer(&terms(&t.artist, &t.title)).await
+}
+
+/// What to search a song database for: the artist and the title's words, in order.
+fn terms(artist: &str, title: &str) -> String {
+    let song: Vec<String> = words(split(title).map_or(title, |(_, s)| s));
+    format!("{artist} {}", song.join(" "))
 }
 
 /// Deezer's best match for a search, such as "queen bohemian rhapsody".
@@ -290,6 +295,63 @@ async fn get(url: &str) -> Option<Value> {
     }
     tracing::warn!("deezer quota exceeded: {url}");
     None
+}
+
+/// The song is sung in English, going by its lyrics on LRCLIB, which is free and keyless. A title does not tell:
+/// Marwa Loud's "Bad Boy" is French. A song without lyrics there, such as an instrumental, does not count as English.
+/// Only when LRCLIB does not answer does an ASCII artist and title count, so autoplay still finds songs.
+pub async fn english(artist: &str, title: &str) -> bool {
+    // ponytail: never evicted, about 100 bytes a song. Cap it if a bot ever runs autoplay for weeks.
+    static FOUND: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Mutex::default);
+    let q = terms(artist, title);
+    if let Some(&known) = FOUND.lock().unwrap().get(&q) {
+        return known;
+    }
+    let Some(lyrics) = lyrics(&q).await else { return artist.is_ascii() && title.is_ascii() };
+    let known = english_text(&lyrics);
+    FOUND.lock().unwrap().insert(q, known);
+    known
+}
+
+/// The lyrics of LRCLIB's best matches, empty when it has none. Several, so that one mislabeled upload does not decide.
+async fn lyrics(q: &str) -> Option<String> {
+    let url = format!("https://lrclib.net/api/search?q={}", encode(q));
+    for _ in 0..4 {
+        let req = HTTP.get(&url).header("User-Agent", "music-bot/1.0").timeout(Duration::from_secs(10));
+        let res = req.send().await.inspect_err(|e| tracing::warn!("lrclib: {e}")).ok()?;
+        // About 45 to 90 requests a minute, in bursts of up to 20.
+        if res.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let wait = res.headers().get("retry-after").and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(1);
+            tokio::time::sleep(Duration::from_secs(wait) + Duration::from_millis(300)).await;
+            continue;
+        }
+        let hits: Vec<Value> = serde_json::from_slice(&res.bytes().await.ok()?).ok()?;
+        let found: Vec<_> = hits.iter().filter_map(|h| h["plainLyrics"].as_str()).take(5).collect();
+        return Some(found.join("\n"));
+    }
+    tracing::warn!("lrclib rate limit exceeded: {q}");
+    None
+}
+
+/// More than a twelfth of the words are common English ones, not counting one for each word with a non-ASCII letter.
+/// A repetitive English song like "One More Time" has about 11 % common words, and a Turkish or Spanish one under 4 %.
+/// The Russian "Kosandra" has 18 % from its English hook, so words in other alphabets count against it (2026-12-25).
+fn english_text(text: &str) -> bool {
+    // None of these is also a common word in another language, as "me", "in" and "no" are.
+    const COMMON: [&str; 48] = [
+        "the", "you", "and", "to", "it", "my", "that", "of", "your", "is", "i'm", "don't", "for", "be", "all", "but",
+        "with", "this", "what", "just", "it's", "when", "i", "was", "have", "are", "can't", "we", "know", "we're",
+        "you're", "they", "she", "her", "his", "like", "never", "there", "if", "at", "i'll", "i've", "how", "from",
+        "want", "gonna", "ain't", "would",
+    ];
+    let text = text.to_lowercase().replace('’', "'");
+    let (mut all, mut common, mut foreign) = (0, 0, 0);
+    for w in text.split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()) {
+        all += 1;
+        common += usize::from(COMMON.contains(&w));
+        foreign += usize::from(!w.is_ascii());
+    }
+    common > foreign + all / 12
 }
 
 fn encode(q: &str) -> String {
@@ -543,6 +605,56 @@ mod tests {
         assert!(!is_record(&up("Sing King - Thriller (Karaoke Version)", "Sing King", 358), &d));
         assert!(!is_record(&up("Michael Jackson - Beat It", "Michael Jackson", 358), &d));
         assert!(of_song(&up("Michael Jackson - Thriller (Official 4K Video)", "Michael Jackson", 822), &d));
+    }
+
+    #[test]
+    fn a_text_is_english_by_its_common_words() {
+        for text in ["I'm not sure that you know what it is", "we walked to the river and it was cold", "Don’t wait for the rain"] {
+            assert!(english_text(text), "{text}");
+        }
+        let other = [
+            "bu gece yine seni bekliyorum",
+            "no me digas que ya no me quieres",
+            "ich will in die Stadt und du bist so weit",
+            "я не знаю где ты, my baby",
+            "je ne sais pas où tu es",
+            "",
+        ];
+        for text in other {
+            assert!(!english_text(text), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "asks LRCLIB"]
+    async fn a_song_is_english_by_its_lyrics() {
+        // European acts and repetitive lyrics, then foreign songs, some with English titles, and songs without lyrics.
+        let songs = [
+            (true, "ABBA", "Dancing Queen"),
+            (true, "Scorpions", "Wind Of Change"),
+            (true, "Daft Punk", "One More Time"),
+            (true, "Shakira", "Hips Don't Lie"),
+            (true, "a-ha", "Take On Me"),
+            (false, "Marwa Loud", "Bad Boy"),
+            (false, "ALIZADE & BEGE", "24/7"),
+            (false, "Miyagi & Andy Panda", "Kosandra"),
+            (false, "Burry Soprano", "Mary Jane"),
+            (false, "Tarkan", "Simarik"),
+            (false, "Luis Fonsi", "Despacito"),
+            (false, "BTS", "Spring Day"),
+            (false, "Isi 98", "Sürət 120"),
+            (false, "Megi Gogitidze", "Mikvarxar Metki"),
+            (false, "Hans Zimmer", "Time"),
+        ];
+        let mut wrong = vec![];
+        for (want, artist, title) in songs {
+            let got = english(artist, title).await;
+            println!("{artist} - {title}: {}", if got { "English" } else { "other" });
+            if got != want {
+                wrong.push(title);
+            }
+        }
+        assert!(wrong.is_empty(), "wrong language: {wrong:?}");
     }
 
     /// Searches for songs whose music video is not the record (spoken or skit intros and outros, sound effects,
