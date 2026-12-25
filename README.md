@@ -9,7 +9,7 @@ A small Discord music bot. It plays YouTube (or anything yt-dlp can read) into a
 | `/queue` | Current song, the next ten, repeat and autoplay modes. |
 | `/np` | The song playing now. |
 | `/repeat <off\|one\|all>` | Repeat nothing, the current song, or the whole queue. |
-| `/autoplay <off\|artist\|genre\|random>` | When the queue runs out, keep playing songs: by the last song's artist, of its genre (as Deezer files the song's album), or from its YouTube Mix by an artist not heard in the last 10 songs. Never a song already played this session. With nothing playing, it starts right away: after the last song, or from a random song of Deezer's top 100 when none has played (the bot joins your voice channel if it is in none). |
+| `/autoplay <off\|artist\|genre\|random>` | When the queue runs out, keep playing songs: by the last song's artist, of the genre most songs of this session have (as Deezer files their albums), or from the YouTube Mixes of random songs of this session, by an artist not heard in the last 10 songs. Genre and random play songs in English, going by their lyrics on LRCLIB, so instrumentals are left out too. Artist plays the artist's songs in any language. Never a song already played this session. With nothing playing, it starts right away: after the last song, or from a random song in English of Deezer's top 100 when none has played (the bot joins your voice channel if it is in none). |
 | `/stop` | Clear the queue and leave. |
 
 The bot leaves on its own 60 s after joining an empty call, or 10 s after the last person leaves.
@@ -68,15 +68,17 @@ cargo run --release
 ## Tests
 
 ```sh
-cargo test                  # queue state machine, autoplay artist and repeat filters
-cargo test -- --ignored     # real yt-dlp search and one autoplay pick per mode
-cargo run --release --example autoplay_walk [artist|genre|random|all] [STEPS]
+cargo test                  # queue state machine, autoplay artist, repeat and language filters
+cargo test -- --ignored     # real yt-dlp search, language lookups and one autoplay pick per mode
+cargo run --release --example autoplay_walk [artist|genre|random|all] [STEPS] [SONG]
 ```
 
-`examples/autoplay_walk.rs` walks 10 autoplay picks (or `STEPS`) from four seed songs in each mode with real
-yt-dlp, YouTube and Deezer, no Discord needed. It exits 0 only if no chain repeats a video or song, every
-artist pick is by the seed's artist, every genre pick has the seed's Deezer genre, and every random chain has
-at least 8 different artists. `.claude/skills/verify-autoplay/` explains how to run and read it.
+`examples/autoplay_walk.rs` walks 10 autoplay picks (or `STEPS`) after each of six sessions in each mode with real
+yt-dlp, YouTube, Deezer and LRCLIB, no Discord needed. Two of the sessions have Turkish songs. It exits 0 only if no
+chain repeats a video or song, every artist pick is by the last song's artist, every genre pick has the session's most
+common Deezer genre, 8 of 10 genre and random picks are in English, and 8 of 10 random picks are by different artists.
+`SONG` keeps only the sessions with that song, such as `tarkan`. `.claude/skills/verify-autoplay/` explains how to
+run and read it.
 
 `examples/dave_spike.rs` is the voice regression check: it joins a channel, plays `spike/tone.ogg`, and
 exits 0 only if Discord's DAVE encryption handshake held for the whole track. See the file header to run it.

@@ -77,39 +77,60 @@ async fn record(t: Track, played: &[Track]) -> Track {
 }
 
 /// A song for autoplay to play after `played`, never one of them. `played` must end with the song that just ended.
-/// - Artist: by the last song's artist, from its YouTube Mix, else from a search for the artist.
-/// - Genre: with the last song's Deezer genre, from the Mix of the last song, else of the two before it.
-/// - Random: any song whose artist none of the last `RECENT` songs had, from the same Mixes as Genre.
+/// - Artist: by the last song's artist, in any language, from its YouTube Mix, else from a search for the artist.
+/// - Genre: with the most common Deezer genre among the played songs, from the Mixes of songs that have it.
+/// - Random: any song whose artist none of the last `RECENT` songs had, from the Mixes of any played songs.
 ///
-/// Each pick shares the last song's artist or genre, so a whole session stays on the first one. It plays the
-/// song's record, not a Mix's music video cut.
+/// Genre and Random pick songs in English, and draw on the whole session, so one foreign song does not start a chain
+/// of them. When the Mixes have no such song, they play one of Deezer's chart, of the genre if it has any.
+/// The pick is the song's record, not a Mix's music video cut.
 ///
-/// With nothing `played`, every mode starts from a popular song and follows that one from then on.
+/// With nothing `played`, every mode starts from a popular song in English.
 pub async fn related(mode: Autoplay, played: &[Track]) -> Option<Track> {
     if played.is_empty() {
-        return popular().await;
+        return popular(ANY_GENRE, played).await;
     }
     let t = pick(mode, played).await?;
     Some(record(t, played).await)
 }
 
-/// A random song of Deezer's top 100.
-async fn popular() -> Option<Track> {
-    let chart = get("https://api.deezer.com/chart/0/tracks?limit=100").await?;
-    let hit = random(chart["data"].as_array()?)?;
-    resolve(&format!("{} {}", hit["artist"]["name"].as_str()?, hit["title"].as_str()?)).await
+/// Deezer's id for all genres.
+const ANY_GENRE: u64 = 0;
+
+/// A random song in English of Deezer's top 100 of a genre, new to `played`. Deezer ranks by the caller's country, so
+/// the chart is only partly in English.
+async fn popular(genre: u64, played: &[Track]) -> Option<Track> {
+    let chart = get(&format!("https://api.deezer.com/chart/{genre}/tracks?limit=100")).await?;
+    for hit in shuffled(chart["data"].as_array()?.clone()) {
+        let (Some(artist), Some(title)) = (hit["artist"]["name"].as_str(), hit["title"].as_str()) else { continue };
+        if !english(artist, title).await {
+            continue;
+        }
+        let Some(t) = resolve(&format!("{artist} {title}")).await else { continue };
+        // YouTube may answer with another song or an instrumental cover, so the upload has to be in English too.
+        let fits = is_new(&t, played) && new_artist(&t, played) && in_genre(&t, genre).await;
+        if fits && english(&t.artist, &t.title).await {
+            return Some(t);
+        }
+    }
+    None
 }
 
-/// A fresh random seed per call: random enough to pick a song without a dependency.
-fn random<T>(from: &[T]) -> Option<&T> {
-    from.get(RandomState::new().build_hasher().finish() as usize % from.len().max(1))
+async fn in_genre(t: &Track, genre: u64) -> bool {
+    genre == ANY_GENRE || deezer(t).await.is_some_and(|d| d.genre_id == genre)
+}
+
+/// Random enough to pick songs without a dependency.
+fn shuffled<T>(mut from: Vec<T>) -> Vec<T> {
+    from.sort_by_cached_key(|_| RandomState::new().build_hasher().finish());
+    from
 }
 
 async fn pick(mode: Autoplay, played: &[Track]) -> Option<Track> {
-    let last = played.last()?;
     match mode {
         Autoplay::Off => None,
         Autoplay::Artist => {
+            let last = played.last()?;
             let by = |t: &Track| main_artist(&t.artist) == main_artist(&last.artist);
             if let Some(t) = mix(last, played).await.into_iter().find(by) {
                 return Some(t);
@@ -118,30 +139,73 @@ async fn pick(mode: Autoplay, played: &[Track]) -> Option<Track> {
             songs(&[&search]).await.into_iter().find(|t| by(t) && is_new(t, played))
         },
         Autoplay::Genre => {
-            let want = deezer(last).await?.genre;
-            for seed in played.iter().rev().take(MIXES) {
-                for t in mix(seed, played).await {
-                    if deezer(&t).await.is_some_and(|d| d.genre == want) {
-                        return Some(t);
-                    }
+            let mut genres = vec![];
+            for t in session(played).into_iter().take(SAMPLE) {
+                if let Some(d) = deezer(&t).await {
+                    genres.push((t, d.genre_id));
                 }
             }
-            None
+            let genre = most_common(genres.iter().map(|(_, g)| *g)).unwrap_or(ANY_GENRE);
+            let seeds = genres.into_iter().filter(|(_, g)| *g == genre).map(|(t, _)| t).collect();
+            if let Some(t) = from_mixes(seeds, genre, played).await {
+                return Some(t);
+            }
+            if let Some(t) = popular(genre, played).await {
+                return Some(t);
+            }
+            popular(ANY_GENRE, played).await
         },
         Autoplay::Random => {
-            for seed in played.iter().rev().take(MIXES) {
-                let fresh: Vec<_> = mix(seed, played).await.into_iter().filter(|t| new_artist(t, played)).collect();
-                if let Some(t) = random(&fresh) {
-                    return Some(t.clone());
-                }
+            if let Some(t) = from_mixes(session(played), ANY_GENRE, played).await {
+                return Some(t);
             }
-            None
+            popular(ANY_GENRE, played).await
         },
     }
 }
 
-/// Played songs whose Mixes Genre and Random mode look through, newest first, before giving up.
+/// Played songs Genre mode takes the genre from. Deezer allows 50 requests per 5 s, and a song costs two.
+const SAMPLE: usize = 20;
+
+/// The different played songs in random order, so a few of them stand for the whole session.
+fn session(played: &[Track]) -> Vec<Track> {
+    let mut seen = HashSet::new();
+    shuffled(played.iter().filter(|t| seen.insert(&t.id)).cloned().collect())
+}
+
+fn most_common(of: impl Iterator<Item = u64>) -> Option<u64> {
+    let mut counts = HashMap::new();
+    of.for_each(|g| *counts.entry(g).or_insert(0) += 1);
+    counts.into_iter().max_by_key(|&(_, n)| n).map(|(g, _)| g)
+}
+
+/// Seeds whose Mixes Genre and Random mode look through before they turn to the chart.
 const MIXES: usize = 3;
+
+/// Songs not in English after which a Mix is given up. LRCLIB allows bursts of about 20 requests, so `MIXES` foreign
+/// Mixes fit in one.
+const FOREIGN: usize = 5;
+
+/// A song in English from the Mixes of the first `MIXES` seeds: of `genre`, or for any genre by a new artist.
+async fn from_mixes(seeds: Vec<Track>, genre: u64, played: &[Track]) -> Option<Track> {
+    for seed in seeds.iter().take(MIXES) {
+        let mut foreign = 0;
+        for t in shuffled(mix(seed, played).await) {
+            if genre == ANY_GENRE && !new_artist(&t, played) {
+                continue;
+            }
+            if !english(&t.artist, &t.title).await {
+                foreign += 1;
+                if foreign == FOREIGN {
+                    break;
+                }
+            } else if in_genre(&t, genre).await {
+                return Some(t);
+            }
+        }
+    }
+    None
+}
 
 /// The songs of `seed`'s YouTube Mix that `played` has not had.
 async fn mix(seed: &Track, played: &[Track]) -> Vec<Track> {
@@ -244,6 +308,7 @@ pub struct Deezer {
     pub title: String,
     /// The primary genre of the album the song is on, as Deezer files it: "Rock", "Pop", "Electro".
     pub genre: String,
+    pub genre_id: u64,
     /// The record's length.
     pub secs: u32,
 }
@@ -275,10 +340,12 @@ fn terms(artist: &str, title: &str) -> String {
 pub async fn search_deezer(q: &str) -> Option<Deezer> {
     let hit = &get(&format!("https://api.deezer.com/search?limit=1&q={}", encode(q))).await?["data"][0];
     let album = get(&format!("https://api.deezer.com/album/{}", hit["album"]["id"].as_u64()?)).await?;
+    let genre = &album["genres"]["data"][0];
     Some(Deezer {
         artist: hit["artist"]["name"].as_str()?.to_owned(),
         title: hit["title"].as_str()?.to_owned(),
-        genre: album["genres"]["data"][0]["name"].as_str()?.to_owned(),
+        genre: genre["name"].as_str()?.to_owned(),
+        genre_id: genre["id"].as_u64()?,
         secs: hit["duration"].as_u64()? as u32,
     })
 }
@@ -596,7 +663,8 @@ mod tests {
 
     #[test]
     fn the_record_is_an_upload_by_its_artist_named_after_it_and_as_long() {
-        let d = Deezer { artist: "Michael Jackson".into(), title: "Thriller".into(), genre: "Pop".into(), secs: 358 };
+        let (artist, title, genre) = ("Michael Jackson".into(), "Thriller".into(), "Pop".into());
+        let d = Deezer { artist, title, genre, genre_id: 132, secs: 358 };
         let up = |title, channel, secs| Track { secs: Some(secs), ..by("x", title, channel) };
         assert!(is_record(&up("Thriller", "Michael Jackson - Topic", 358), &d));
         assert!(is_record(&up("Michael Jackson - Thriller (Lyrics)", "LyricLandia", 360), &d));
