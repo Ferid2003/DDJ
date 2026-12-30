@@ -1,0 +1,267 @@
+/// Discord's REST API and main gateway.
+/// https://docs.discord.com/developers/events/gateway
+namespace ddj
+
+/// The bot's token. Never logged.
+pub service Token { fn token() -> str }
+priv fn locked(s: str) -> Shared<Mutex<str>> { Shared.new_mutex(s.clone()) }
+pub layer Token.Is(value: str): Token {
+    let kept: Shared<Mutex<str>> = locked(value)
+    fn token() -> str { Shared.with_mutex(kept) { mut t => t.clone() } }
+}
+
+/// Calls the REST API, waiting out rate limits. The status, and the answer if it was JSON.
+pub fn rest(method: http.Method, path: str, body: str) -> (u64, std.json.Value) needs { http.Client, std.sys.Clock, Token, Log } {
+    let auth: str = "Bot ${Token.token()}"
+    // Paths hold interaction tokens, so logs name only their first part.
+    let what: str = path.split("/")[1].clone()
+    for _ in 0..5u64 {
+        let r: http.ClientResponse = try {
+            send(method, "https://discord.com/api/v10$path", [("Authorization", auth.clone()), ("User-Agent", "DiscordBot (ddj, 0.1.0)")], body, 30_000)?
+        } catch { NoAnswer { why } => {
+            warn("discord $what: $why")
+            return (0, std.json.Value.Null)
+        } }
+        let v: std.json.Value = std.json.Value.parse_bytes(r.body) ?? std.json.Value.Null
+        if r.status == 429 {
+            let secs: f64 = if dig(v, "retry_after") is .Some(x) { x.as_f64() ?? 1.0 } else { 1.0 }
+            let ms: u64 = if secs > 0.0 && secs < 60.0 { (secs * 1000.0).to_u64() } else { 1000 }
+            std.sys.Clock.sleep(std.time.millis((ms + 50).to_i64()))
+            continue
+        }
+        if r.status >= 300 { warn("discord $what: status ${r.status} ${text(v, "message")}") }
+        return (r.status.to_u64(), v)
+    }
+    warn("discord $what: still rate limited")
+    (429, std.json.Value.Null)
+}
+
+/// Message JSON. Titles come from strangers, so nothing in them may ping anyone.
+pub fn message(content: str) -> str { "{\"content\":${std.json.encode(content)},\"allowed_mentions\":{\"parse\":[]}}" }
+
+/// Close codes after which Discord wants no reconnect, with why.
+priv fn fatal(code: u16) -> Option<str> {
+    match code {
+        4004 => .Some("the token was not accepted")
+        4010 | 4011 => .Some("sharding is required")
+        4012 => .Some("this gateway version is gone")
+        4013 | 4014 => .Some("the intents are not allowed")
+        _ => .None
+    }
+}
+
+/// How a gateway connection ended.
+priv enum Over { Resume, Fresh, Fatal { why: str }, Quit }
+
+/// What a lost connection needs to pick up where it was.
+priv struct Session { id: str = "", url: str = "", seq: Option<u64> = Option.None, registered: bool = false }
+
+/// Stays connected until the bot quits. Without `serve` it neither registers nor answers commands, for a test
+/// beside a running bot.
+pub fn gateway(st: Shared<Mutex<State>>, serve: bool)
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, Token, Log }
+{
+    let s = Session {}
+    let wait: u64 = 1
+    while true {
+        let began: u64 = std.sys.Clock.now()
+        let over: Over = try { talk(st, serve, mut s)? } catch { e => {
+            warn("gateway: $e")
+            Over.Resume
+        } }
+        match over {
+            .Quit => {
+                Shared.with_mutex(st) { mut x => x.closed = true }
+                return
+            }
+            .Fatal(why) => {
+                error("gateway: $why")
+                Shared.with_mutex(st) { mut x => {
+                    x.quit = .Some(1)
+                    x.closed = true
+                } }
+                return
+            }
+            .Fresh => { s = Session { registered: s.registered } }
+            .Resume => ()
+        }
+        // Back off while connections fail at once; Discord allows 1000 logins a day.
+        wait = if std.sys.Clock.now() - began > 60_000 * MS { 1 } else if wait < 60 { wait * 2 } else { 60 }
+        for _ in 0..wait * 10 {
+            std.sys.Clock.sleep(std.time.millis(100))
+            if Shared.with_mutex(st, { mut x => x.quit is .Some(_) }) {
+                Shared.with_mutex(st) { mut x => x.closed = true }
+                return
+            }
+        }
+    }
+}
+
+/// One gateway connection, from hello to close.
+priv fn talk(st: Shared<Mutex<State>>, serve: bool, mut s: Session) -> Over
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, Token, Log }
+    fails { http.WsConnError }
+{
+    let host: str = if s.url != "" { s.url.clone() } else { "wss://gateway.discord.gg" }
+    // A big server's GUILD_CREATE is several megabytes.
+    let limits = http.WsDialConfig { client: http.WsClientConfig { max_frame_bytes: 67_108_864, max_message_bytes: 67_108_864 } }
+    let ws: http.WsConn = http.WsConn.connect("$host/?v=10&encoding=json", [], .None, limits)?
+    // 4000 keeps the session, so that it can be resumed; 1000 ends it, and with it our voice call.
+    let code: u16 = 4000
+    let over: Result<Over, http.WsConnError> = try converse(st, serve, mut s, mut ws, mut code)
+    ws.close(http.WsClose.Status { code, reason: "" }, 2000)
+    over?
+}
+
+priv fn converse(st: Shared<Mutex<State>>, serve: bool, mut s: Session, mut ws: http.WsConn, mut code: u16) -> Over
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Token, Log } fails { http.WsConnError }
+{
+    let every: u64 = 0
+    let beat_at: u64 = 0
+    let answered: bool = true
+    while true {
+        let now: u64 = std.sys.Clock.now()
+        let by: u64 = now + 5000 * MS
+        if Shared.with_mutex(st, { mut x => x.quit is .Some(_) }) {
+            code = 1000
+            return .Quit
+        }
+        if every > 0 {
+            let lines: Vec<str> = Shared.with_mutex(st) { mut x => std.mem.replace(mut x.out, []) }
+            for line in lines { ws.send_text(line, by)? }
+            if now >= beat_at {
+                if !answered {
+                    warn("gateway: no heartbeat answer")
+                    return .Resume
+                }
+                answered = false
+                beat_at = now + every
+                ws.send_text("{\"op\":1,\"d\":${if s.seq is .Some(n) { "$n" } else { "null" }}}", by)?
+            }
+        }
+        let heard: Heard = hear(mut ws, now + 50 * MS)?
+        if heard is .Gone { return .Resume }
+        let .Event(ev) = heard else { continue }
+        match ev {
+            .Message(m) => {
+                let .Text(raw) = m else { continue }
+                let v: std.json.Value = std.json.Value.parse(raw) ?? { continue }
+                if dig(v, "s") is .Some(n) && n.as_u64() is .Some(x) { s.seq = .Some(x) }
+                match number(v, "op") {
+                    0 => on_event(st, serve, mut s, text(v, "t"), v)
+                    1 => { beat_at = 0 }
+                    7 => return .Resume
+                    9 => {
+                        let resumable: bool = dig(v, "d") is .Some(d) && d.as_bool() == Option.Some(true)
+                        return if resumable { .Resume } else { .Fresh }
+                    }
+                    10 => {
+                        every = number(v, "d.heartbeat_interval") * MS
+                        beat_at = now + every / 2
+                        let token: str = std.json.encode(Token.token())
+                        if s.id != "" && s.seq is .Some(n) {
+                            ws.send_text("{\"op\":6,\"d\":{\"token\":$token,\"session_id\":${std.json.encode(s.id)},\"seq\":$n}}", by)?
+                        } else {
+                            // Intents: GUILDS and GUILD_VOICE_STATES.
+                            ws.send_text("{\"op\":2,\"d\":{\"token\":$token,\"intents\":129,\"properties\":{\"os\":\"linux\",\"browser\":\"ddj\",\"device\":\"ddj\"}}}", by)?
+                        }
+                    }
+                    11 => { answered = true }
+                    _ => ()
+                }
+            }
+            .Closed(c) => {
+                if c is .Clean(f) && f is .Status { code: why, reason } {
+                    if fatal(why) is .Some(text) { return .Fatal { why: "$text ($why)" } }
+                    info("gateway: closed with $why $reason")
+                    // The session is gone after these, so log in again.
+                    if why == 1000 || why == 1001 || why == 4007 || why == 4009 { return .Fresh }
+                }
+                return .Resume
+            }
+            _ => ()
+        }
+    }
+    .Resume
+}
+
+priv fn on_event(st: Shared<Mutex<State>>, serve: bool, mut s: Session, name: str, v: std.json.Value) needs { http.Client, std.sys.Clock, Token, Log } {
+    let .Some(d) = dig(v, "d") else { return }
+    match name {
+        "READY" => {
+            s.id = text(d, "session_id")
+            s.url = text(d, "resume_gateway_url")
+            let me: u64 = number(d, "user.id")
+            Shared.with_mutex(st) { mut x => x.me = me }
+            if serve && !s.registered {
+                let (status, _) = rest(.Put, "/applications/${number(d, "application.id")}/commands", COMMANDS)
+                s.registered = status == 200
+                if s.registered { info("connected as ${text(d, "user.username")}, commands registered") }
+            }
+        }
+        "INTERACTION_CREATE" => { if serve { Shared.with_mutex(st) { mut x => x.jobs.push(.Command { data: d.encode() }) } } }
+        "GUILD_CREATE" => {
+            let server = Server {}
+            if dig(d, "voice_states") is .Some(all) {
+                for i in 0..all.len() { server.voice.insert(number(all, "$i.user_id"), number(all, "$i.channel_id")) }
+            }
+            if dig(d, "members") is .Some(all) {
+                for i in 0..all.len() { if is_true(all, "$i.user.bot") { server.bots.push(number(all, "$i.user.id")) } }
+            }
+            let guild: u64 = number(d, "id")
+            Shared.with_mutex(st) { mut x => {
+                // After a new login, keep the voice session a running player still uses.
+                let old: Server = x.server(guild)
+                x.servers.insert(guild, Server { session: old.session, token: old.token, endpoint: old.endpoint, moves: old.moves, ..server })
+                // A login that lost our place in a call: join it again.
+                if x.players.get_view(guild) is .Some(p) && p.phase == .Live && !x.server(guild).voice.contains(x.me) { x.move_to(guild, p.voice) }
+            } }
+        }
+        "GUILD_DELETE" => {
+            if !is_true(d, "unavailable") { Shared.with_mutex(st) { mut x => x.tell(number(d, "id"), .Stop) } }
+        }
+        "VOICE_STATE_UPDATE" => on_voice_state(st, d)
+        "VOICE_SERVER_UPDATE" => {
+            Shared.with_mutex(st) { mut x => {
+                let guild: u64 = number(d, "guild_id")
+                let old: Server = x.server(guild)
+                // No endpoint means that the voice server went away and a new one will be named.
+                x.servers.insert(guild, Server { token: text(d, "token"), endpoint: text(d, "endpoint"), moves: old.moves + 1, ..old })
+            } }
+        }
+        _ => ()
+    }
+}
+
+priv fn is_true(v: view std.json.Value, path: str) -> bool { dig(v, path) is .Some(b) && b.as_bool() == Option.Some(true) }
+
+/// Keeps each player's view of its call current: who is in it, and whether the bot still is.
+priv fn on_voice_state(st: Shared<Mutex<State>>, d: view std.json.Value) {
+    let guild: u64 = number(d, "guild_id")
+    let user: u64 = number(d, "user_id")
+    let channel: u64 = number(d, "channel_id")
+    Shared.with_mutex(st) { mut x => {
+        let s: Server = x.server(guild)
+        if is_true(d, "member.user.bot") && !s.bots.contains(user) { s.bots.push(user) }
+        if channel == 0 { let _ = s.voice.remove(user) } else { s.voice.insert(user, channel) }
+        if user == x.me { s.session = text(d, "session_id") }
+        let here: u64 = if s.voice.get_view(x.me) is .Some(c) { c } else { 0 }
+        let humans: u64 = s.humans_in(here)
+        x.servers.insert(guild, s)
+        if here != 0 { let _ = x.players.modify(guild) { mut p => p.voice = here } }
+        x.tell(guild, if here == 0 { .Stop } else { .Occupancy(humans) })
+    } }
+}
+
+/// Leaves a command for a server's player, if it has one that plays.
+pub fn State.tell(mut s: State, guild: u64, cmd: Cmd) {
+    let _ = s.players.modify(guild) { mut p => if p.phase == .Live {
+        p.inbox.push(cmd.clone())
+    } }
+}
+
+/// Joins `channel`, or leaves voice when it is 0.
+pub fn State.move_to(mut s: State, guild: u64, channel: u64) {
+    let to: str = if channel == 0 { "null" } else { "\"$channel\"" }
+    s.out.push("{\"op\":4,\"d\":{\"guild_id\":\"$guild\",\"channel_id\":$to,\"self_mute\":false,\"self_deaf\":false}}")
+}

@@ -1,0 +1,75 @@
+namespace ddj
+
+/// An interaction the way Discord sends it, cut to what is read here.
+priv fn sent(name: str, options: str) -> str {
+    "{\"id\":\"11\",\"application_id\":\"12\",\"type\":2,\"token\":\"tok\",\"guild_id\":\"1\",\"channel_id\":\"3\",\"member\":{\"user\":{\"id\":\"7\"}},\"data\":{\"id\":\"13\",\"name\":\"$name\",\"type\":1,\"options\":[$options]}}"
+}
+
+/// Path and text of every reply since the last call.
+priv fn replies() -> Vec<(str, str)> needs { http.ClientStubCtrl } {
+    let out: Vec<(str, str)> = []
+    for r in http.ClientStubCtrl.requests() {
+        let v: std.json.Value = std.json.Value.parse(if r.body is .Json { data } { data.clone() } else { "" }) ?? std.json.Value.Null
+        let said: str = text(v, "data.content")
+        out.push((r.url.clone(), if said != "" { said } else { text(v, "content") }))
+    }
+    http.ClientStubCtrl.clear_requests()
+    out
+}
+
+test "every command answers its interaction, in the Rust bot's words" {
+    let st: Shared<Mutex<State>> = Shared.new_mutex(State { me: 9 })
+    let ok = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 204 })
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(ok), Token.Is("secret"), Log.Off } {
+        let here: str = "https://discord.com/api/v10/interactions/11/tok/callback"
+        // No player and no voice channel.
+        command(st, sent("skip", ""))
+        command(st, sent("play", "{\"name\":\"query\",\"type\":3,\"value\":\"x\"}"))
+        assert replies() == [(here.clone(), "Nothing playing."), (here.clone(), "Join a voice channel first.")]
+        // A player with a song.
+        let p = Player { guild: 1, voice: 2, text: 3, phase: .Live }
+        let _ = p.queue.enqueue(track("a", "Song \"A\"", "", .None))
+        Shared.with_mutex(st) { mut s => s.players.insert(1, p.clone()) }
+        command(st, sent("np", ""))
+        command(st, sent("queue", ""))
+        command(st, sent("repeat", "{\"name\":\"mode\",\"type\":4,\"value\":2}"))
+        command(st, sent("autoplay", "{\"name\":\"mode\",\"type\":4,\"value\":3}"))
+        command(st, sent("skip", ""))
+        command(st, sent("stop", ""))
+        assert replies() == [
+            (here.clone(), "Now playing: **Song \"A\"**\n<https://www.youtube.com/watch?v=a>"),
+            (here.clone(), "**Queue** (repeat: off, autoplay: off)\nPlaying: Song \"A\""),
+            (here.clone(), "Repeat: all"),
+            (here.clone(), "Autoplay: random"),
+            (here.clone(), "Skipped."),
+            (here.clone(), "Stopped."),
+        ]
+        // /play in a channel: "thinking" first, then the answer as a follow-up. YouTube finds nothing here.
+        Shared.with_mutex(st) { mut s => {
+            let x: Server = s.server(1)
+            x.voice.insert(7, 2)
+            s.servers.insert(1, x)
+        } }
+        command(st, sent("play", "{\"name\":\"query\",\"type\":3,\"value\":\"x\"}"))
+        let all: Vec<(str, str)> = replies()
+        assert all[0] == (here.clone(), "")
+        assert all[all.len() - 1] == ("https://discord.com/api/v10/webhooks/12/tok", "Nothing found for: x")
+    }
+    Shared.release_mutex(move st)
+}
+
+test "the bot and other bots are no listeners, and being thrown out stops the player" {
+    let st: Shared<Mutex<State>> = Shared.new_mutex(State { me: 9 })
+    Shared.with_mutex(st) { mut s => s.players.insert(1, Player { guild: 1, voice: 2, text: 3, phase: .Live }) }
+    let seen: Vec<str> = []
+    for e in [("9", "\"2\"", "true"), ("8", "\"2\"", "true"), ("7", "\"2\"", "false"), ("7", "null", "false"), ("9", "null", "true")] {
+        let v: std.json.Value = std.json.Value.parse("{\"guild_id\":\"1\",\"user_id\":\"${e.0}\",\"channel_id\":${e.1},\"session_id\":\"s\",\"member\":{\"user\":{\"bot\":${e.2}}}}") ?? std.json.Value.Null
+        on_voice_state(st, v)
+        let last: str = Shared.with_mutex(st) { mut s => if s.players.get_view(1) is .Some(p) {
+            match p.inbox[p.inbox.len() - 1] { .Occupancy(n) => "$n", .Stop => "stop", _ => "?" }
+        } else { "gone" } }
+        seen.push(last)
+    }
+    assert seen == ["0", "0", "1", "0", "stop"]
+    Shared.release_mutex(move st)
+}

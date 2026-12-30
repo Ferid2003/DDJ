@@ -1,0 +1,97 @@
+/// Takes the Opus packets out of a WebM file as it downloads.
+namespace ddj
+
+pub struct Webm {
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Bytes of an element of no interest that are still to come.
+    skip: u64 = 0
+}
+
+pub struct NotWebm { why: str }
+
+/// An EBML number of up to 8 bytes at `at`, with its length, or None when `d` ends inside it.
+/// `keep` leaves the length marker in, as element ids are written.
+priv fn vint(d: [u8], at: u64, keep: bool) -> Option<(u64, u64)> fails { NotWebm } {
+    if at >= d.len() { return .None }
+    let first: u64 = d[at].to_u64()
+    if first == 0 { fail NotWebm { why: "bad element" } }
+    let n: u64 = 1
+    let mark: u64 = 128
+    while first & mark == 0 {
+        n += 1
+        mark >>= 1
+    }
+    if at + n > d.len() { return .None }
+    let x: u64 = if keep { first } else { first ^ mark }
+    for i in 1..n { x = (x << 8) | d[at + i].to_u64() }
+    .Some((x, n))
+}
+
+/// Adds the packets `chunk` completes to `out`.
+pub fn Webm.feed(mut w: Webm, chunk: [u8], mut out: Vec<Vec<u8>>) fails { NotWebm } {
+    w.buf.push_bytes(chunk)
+    let at: u64 = 0
+    while true {
+        let left: u64 = w.buf.len() - at
+        if w.skip > 0 {
+            let n: u64 = if w.skip < left { w.skip } else { left }
+            w.skip -= n
+            at += n
+            if w.skip > 0 { break }
+        }
+        let d: [u8] = w.buf.view_of()
+        let .Some(id) = vint(d, at, true)? else { break }
+        let .Some(size) = vint(d, at + id.1, false)? else { break }
+        let body: u64 = at + id.1 + size.1
+        match id.0 {
+            // Segment, Cluster and BlockGroup: look inside.
+            0x18538067 | 0x1F43B675 | 0xA0 => { at = body }
+            // SimpleBlock and Block: track number, 2 bytes of time, flags, packet.
+            0xA3 | 0xA1 => {
+                if size.0 > 1_000_000 { fail NotWebm { why: "a block is too long" } }
+                if d.len() - body < size.0 { break }
+                let .Some(track) = vint(d, body, false)? else { fail NotWebm { why: "bad block" } }
+                let head: u64 = track.1 + 3
+                if size.0 <= head || d[body + head - 1] & 6 != 0 { fail NotWebm { why: "unsupported block" } }
+                out.push(d[body + head..body + size.0].to_vec())
+                at = body + size.0
+            }
+            _ => {
+                w.skip = size.0
+                at = body
+            }
+        }
+    }
+    w.buf.consume(at)
+}
+
+/// The length of an Opus packet in 48 kHz samples (RFC 6716 section 3.1).
+pub fn opus_samples(p: [u8]) -> u64 {
+    if p.len() == 0 { return 960 }
+    let c: u64 = p[0].to_u64() >> 3
+    let frame: u64 = if c < 12 {
+        [480u64, 960, 1920, 2880][c & 3]
+    } else if c < 16 {
+        [480u64, 960][c & 1]
+    } else {
+        [120u64, 240, 480, 960][c & 3]
+    }
+    frame * match p[0] & 3 { 0 => 1, 3 => if p.len() > 1 { (p[1] & 63).to_u64() } else { 1 }, _ => 2 }
+}
+
+test "packets come out whole however the file is cut" {
+    // EBML header, Segment and Cluster of unknown size, a time, a SimpleBlock, and a Block in a BlockGroup.
+    let file: Vec<u8> = b"\x1A\x45\xDF\xA3\x82\x00\x00\x18\x53\x80\x67\x01\xFF\xFF\xFF\xFF\xFF\xFF\xFF\x1F\x43\xB6\x75\xFF\xE7\x81\x00\xA3\x87\x81\x00\x00\x80\xFC\x01\x02\xA0\x87\xA1\x85\x81\x00\x14\x00\x07"
+    for size in 1..file.len() + 1 {
+        let w = Webm {}
+        let out: Vec<Vec<u8>> = []
+        let at: u64 = 0
+        while at < file.len() {
+            let to: u64 = if at + size < file.len() { at + size } else { file.len() }
+            w.feed(file.view_of()[at..to], mut out)?
+            at = to
+        }
+        assert out == [[0xFC, 1, 2], [7]]
+    }
+    assert opus_samples([0xFC]) == 960 && opus_samples([0xF8, 0xFF, 0xFE]) == 960 && opus_samples([0x1B, 2]) == 5760
+}

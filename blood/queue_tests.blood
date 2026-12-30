@@ -1,0 +1,101 @@
+namespace ddj
+
+priv fn t(id: str) -> Track { Track { title: id.upper(), url: "https://youtu.be/$id", id: id.clone(), artist: "", secs: .None } }
+
+priv fn queue_of(repeat: Repeat, autoplay: Autoplay, ids: Vec<str>) -> Queue {
+    let q = Queue { repeat, autoplay }
+    for id in ids { let _ = q.enqueue(t(id)) }
+    q
+}
+
+priv fn fetch(mode: Autoplay, ids: Vec<str>) -> Next { Next.Related { mode, played: ids.map { id => t(id) } } }
+
+test "the first track plays and later ones get queue positions" {
+    let q = Queue {}
+    assert q.enqueue(t("a")) == 0
+    assert q.enqueue(t("b")) == 1
+    assert q.enqueue(t("c")) == 2
+    assert q.current == Option.Some(t("a"))
+}
+
+test "repeat off plays in order then idles" {
+    let q = queue_of(.Off, .Off, ["a", "b", "c"])
+    assert q.advance(.Finished) == Next.Play(t("b"))
+    assert q.advance(.Skipped) == Next.Play(t("c"))
+    assert q.advance(.Finished) == Next.Idle
+    assert q.current == Option<Track>.None
+    assert q.advance(.Skipped) == Next.Idle
+}
+
+test "repeat one replays until skipped" {
+    let q = queue_of(.One, .Off, ["a", "b"])
+    assert q.advance(.Finished) == Next.Play(t("a"))
+    assert q.advance(.Finished) == Next.Play(t("a"))
+    assert q.advance(.Skipped) == Next.Play(t("b"))
+    assert q.advance(.Finished) == Next.Play(t("b"))
+}
+
+test "repeat all cycles the queue and skip keeps the track" {
+    let q = queue_of(.All, .Artist, ["a", "b"])
+    assert q.advance(.Finished) == Next.Play(t("b"))
+    assert q.advance(.Skipped) == Next.Play(t("a"))
+    assert q.advance(.Finished) == Next.Play(t("b"))
+}
+
+test "a failed track is dropped even under repeat" {
+    let q = queue_of(.One, .Off, ["a", "b"])
+    assert q.advance(.Failed) == Next.Play(t("b"))
+    let r = queue_of(.All, .Off, ["a"])
+    assert r.advance(.Failed) == Next.Idle
+}
+
+test "autoplay asks for a track in its mode after the last one that was never played" {
+    let q = queue_of(.Off, .Genre, ["a", "b"])
+    assert q.advance(.Finished) == Next.Play(t("b"))
+    assert q.advance(.Finished) == fetch(.Genre, ["a", "b"])
+    assert q.current == Option<Track>.None
+    assert q.enqueue(t("r")) == 0
+    assert q.advance(.Skipped) == fetch(.Genre, ["a", "b", "r"])
+}
+
+test "an autoplay mode set mid-song decides what follows it" {
+    for mode in [Autoplay.Artist, Autoplay.Genre, Autoplay.Random] {
+        let q = queue_of(.Off, .Off, ["a"])
+        assert q.peek() == Next.Idle
+        q.autoplay = mode
+        assert q.peek() == fetch(mode, ["a"])
+        q.autoplay = .Off
+        assert q.advance(.Finished) == Next.Idle
+    }
+}
+
+test "autoplay history keeps the latest tracks" {
+    let q = queue_of(.Off, .Artist, [])
+    let next = Next.Idle
+    for i in 0..HISTORY + 1 {
+        let _ = q.enqueue(t("$i"))
+        next = q.advance(.Finished)
+    }
+    let .Related { played, .. } = next else { fail std.NotFound {} }
+    assert played.len() == HISTORY
+    assert played[0] == t("1") && played[HISTORY - 1] == t("$HISTORY")
+}
+
+test "peek shows what plays after the current track finishes" {
+    let q = queue_of(.Off, .Off, ["a", "b"])
+    assert q.peek() == Next.Play(t("b"))
+    assert q.current == Option.Some(t("a"))
+    assert q.advance(.Finished) == Next.Play(t("b"))
+    assert queue_of(.One, .Off, ["a", "b"]).peek() == Next.Play(t("a"))
+    assert queue_of(.All, .Off, ["a"]).peek() == Next.Play(t("a"))
+    assert queue_of(.Off, .Random, ["a"]).peek() == fetch(.Random, ["a"])
+    assert Queue {}.peek() == Next.Idle
+}
+
+test "view lists current and upcoming with modes" {
+    assert queue_of(.All, .Artist, ["a", "b"]).view() == "**Queue** (repeat: all, autoplay: artist)\nPlaying: A\n1. B"
+    assert Queue {}.view() == "**Queue** (repeat: off, autoplay: off)\n(idle)"
+    let ids: Vec<str> = []
+    for i in 0..13u64 { ids.push("x$i") }
+    assert queue_of(.Off, .Off, ids).view().ends_with("\n10. X10\n...and 2 more")
+}

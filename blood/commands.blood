@@ -1,0 +1,155 @@
+/// The slash commands.
+namespace ddj
+
+/// As the Rust bot registers them: for servers only, choices by their number.
+priv const COMMANDS: str = r#"[
+{"name":"play","description":"Play a song by search terms or URL, or add it to the queue","type":1,"contexts":[0],"options":[{"type":3,"name":"query","description":"Search terms or a URL","required":true,"autocomplete":false}]},
+{"name":"skip","description":"Skip the current song","type":1,"contexts":[0],"options":[]},
+{"name":"queue","description":"Show the queue","type":1,"contexts":[0],"options":[]},
+{"name":"np","description":"Show the song playing now","type":1,"contexts":[0],"options":[]},
+{"name":"repeat","description":"Repeat nothing, the current song, or the whole queue","type":1,"contexts":[0],"options":[{"type":4,"name":"mode","description":"A slash command parameter","required":true,"autocomplete":false,"choices":[{"name":"off","value":0},{"name":"one","value":1},{"name":"all","value":2}]}]},
+{"name":"autoplay","description":"When the queue runs out, play songs by the same artist, of the same genre, or at random","type":1,"contexts":[0],"options":[{"type":4,"name":"mode","description":"A slash command parameter","required":true,"autocomplete":false,"choices":[{"name":"off","value":0},{"name":"artist","value":1},{"name":"genre","value":2},{"name":"random","value":3}]}]},
+{"name":"stop","description":"Stop, clear the queue and leave the voice channel","type":1,"contexts":[0],"options":[]}
+]"#
+
+/// Answers one interaction.
+pub fn command(st: Shared<Mutex<State>>, data: str) needs { http.Client, std.sys.Clock, std.tasks.Tasks, Token, Log } {
+    let v: std.json.Value = std.json.Value.parse(data) ?? { return }
+    if number(v, "type") != 2 { return }
+    let reply: str = "/interactions/${text(v, "id")}/${text(v, "token")}/callback"
+    let guild: u64 = number(v, "guild_id")
+    let name: str = text(v, "data.name")
+    if name == "play" {
+        let query: str = text(v, "data.options.0.value")
+        let user: u64 = number(v, "member.user.id")
+        let voice: u64 = Shared.with_mutex(st) { mut s => if s.server(guild).voice.get_view(user) is .Some(c) { c } else { 0 } }
+        if voice == 0 {
+            let _ = rest(.Post, reply, "{\"type\":4,\"data\":${message("Join a voice channel first.")}}")
+            return
+        }
+        // Finding the song takes longer than the 3 s Discord waits: answer "thinking" first.
+        let _ = rest(.Post, reply, "{\"type\":5}")
+        let answer: str = play(st, guild, voice, number(v, "channel_id"), query)
+        let _ = rest(.Post, "/webhooks/${text(v, "application_id")}/${text(v, "token")}", message(answer))
+        return
+    }
+    let answer: str = Shared.with_mutex(st) { mut s => control(mut s, guild, name, number(v, "data.options.0.value")) }
+    let _ = rest(.Post, reply, "{\"type\":4,\"data\":${message(answer)}}")
+}
+
+/// Carries out every command but /play and returns the reply.
+pub fn control(mut s: State, guild: u64, name: str, mode: u64) -> str {
+    let answer: str = "Nothing playing."
+    let _ = s.players.modify(guild) { mut p => {
+        if p.phase != .Live { return }
+        match name {
+            "skip" => {
+                p.inbox.push(.Skip)
+                answer = "Skipped."
+            }
+            "queue" => { answer = p.queue.view() }
+            "np" => { if p.queue.current is .Some(t) { answer = "Now playing: **${t.title}**\n<${t.url}>" } }
+            "repeat" => {
+                p.queue.repeat = match mode { 1 => .One, 2 => .All, _ => .Off }
+                answer = "Repeat: ${p.queue.repeat.name()}"
+            }
+            "autoplay" => {
+                p.queue.autoplay = match mode { 1 => .Artist, 2 => .Genre, 3 => .Random, _ => .Off }
+                answer = "Autoplay: ${p.queue.autoplay.name()}"
+            }
+            "stop" => {
+                p.inbox.push(.Stop)
+                answer = "Stopped."
+            }
+            _ => ()
+        }
+        p.changed = true
+    } }
+    answer
+}
+
+/// Finds the song, joins the call if need be, and queues it. Returns the reply.
+pub fn play(st: Shared<Mutex<State>>, guild: u64, voice: u64, channel: u64, query: str) -> str needs { http.Client, std.sys.Clock, std.tasks.Tasks, Log } {
+    let .Some(t) = resolve(query) else { return "Nothing found for: $query" }
+    let problem: str = join(st, guild, voice, channel)
+    if problem != "" { return problem }
+    let place: Option<u64> = Shared.with_mutex(st) { mut s => {
+        let place: Option<u64> = .None
+        let _ = s.players.modify(guild) { mut p => if p.phase == .Live {
+            let n: u64 = p.queue.enqueue(t)
+            p.changed = true
+            if n == 0 {
+                // An autoplay lookup may be under way: this song replaces whatever it finds.
+                p.epoch += 1
+                p.inbox.push(.Start(t.clone()))
+            }
+            place = .Some(n)
+        } }
+        place
+    } }
+    match place {
+        .Some(0) => "Now playing: **${t.title}**"
+        .Some(n) => "Queued #$n: **${t.title}**"
+        .None => "The player just stopped, try again."
+    }
+}
+
+/// What to do about a player that is or is not there.
+priv enum Seat { Ours, Wait, Join, No { why: str } }
+
+/// Joins `voice` and starts a player, unless the server has one there. Returns a message for the user, or "".
+priv fn join(st: Shared<Mutex<State>>, guild: u64, voice: u64, channel: u64) -> str needs { std.sys.Clock } {
+    while true {
+        let seat: Seat = Shared.with_mutex(st) { mut s => {
+            let seat = Seat.Join
+            if s.players.get_view(guild) is .Some(p) {
+                seat = match p.phase {
+                    .Live => if p.voice == voice { .Ours } else { .No { why: "I'm already playing in <#${p.voice}>." } }
+                    .Leaving => .No { why: "I'm leaving the call, try again in a moment." }
+                    _ => .Wait
+                }
+            } else {
+                let old: Server = s.server(guild)
+                s.servers.insert(guild, Server { session: "", token: "", endpoint: "", ..old })
+                s.players.insert(guild, Player { guild, voice, text: channel })
+                s.move_to(guild, voice)
+            }
+            seat
+        } }
+        match seat {
+            .Ours => return ""
+            .No(why) => return why
+            // Another /play is joining: see how that goes.
+            .Wait => std.sys.Clock.sleep(std.time.millis(50))
+            .Join => break
+        }
+    }
+    let by: u64 = std.sys.Clock.now() + 10_000 * MS
+    while !Shared.with_mutex(st, { mut s => s.server(guild).ready() }) {
+        if std.sys.Clock.now() >= by {
+            Shared.with_mutex(st) { mut s => {
+                let _ = s.players.remove(guild)
+                s.move_to(guild, 0)
+            } }
+            return "Could not join <#$voice>: failed to join voice channel: gateway response from Discord timed out"
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    Shared.with_mutex(st) { mut s => s.jobs.push(.Play { guild }) }
+    while true {
+        let phase: Option<Phase> = Shared.with_mutex(st) { mut s => if s.players.get_view(guild) is .Some(p) { Option.Some(p.phase.clone()) } else { Option<Phase>.None } }
+        match phase {
+            .Some(p) => match p {
+                .Joining => ()
+                .Live => return ""
+                _ => break
+            }
+            .None => break
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    "Could not join <#$voice>: failed to join voice channel: establishing connection failed"
+}
+
+/// Whether Discord has told us all we need to connect to voice.
+pub fn Server.ready(s: Server) -> bool { s.session != "" && s.token != "" && s.endpoint != "" }

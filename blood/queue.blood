@@ -1,0 +1,100 @@
+/// The queue as a pure state machine: no I/O, the player carries out each `Next`.
+namespace ddj
+
+/// Songs autoplay will not pick again.
+pub const HISTORY: u64 = 200
+
+@derive(Copy, Eq, Show)
+pub enum Repeat { Off, One, All }
+
+/// What autoplay plays when the queue runs out; see `ddj.related`.
+@derive(Copy, Eq, Show)
+pub enum Autoplay { Off, Artist, Genre, Random }
+
+pub fn Repeat.name(r: Repeat) -> str { match r { .Off => "off", .One => "one", .All => "all" } }
+pub fn Autoplay.name(a: Autoplay) -> str { match a { .Off => "off", .Artist => "artist", .Genre => "genre", .Random => "random" } }
+
+@derive(Eq, Show)
+pub struct Track {
+    title: str
+    url: str
+    id: str
+    /// Who the title or channel credits, as written: "Billie Eilish, Khalid".
+    artist: str
+    /// The upload's length, when the search or playlist gave one.
+    secs: Option<u64>
+}
+
+/// How the current track stopped.
+@derive(Copy, Eq)
+pub enum End {
+    Finished
+    Skipped
+    /// Never replayed or re-queued, so a broken track cannot loop forever.
+    Failed
+}
+
+@derive(Eq, Show)
+pub enum Next {
+    Play(Track)
+    /// The queue ran dry with autoplay on: look up a track for `mode` after the last of `played`, and none of them.
+    Related { mode: Autoplay, played: Vec<Track> }
+    Idle
+}
+
+pub struct Queue {
+    current: Option<Track> = Option.None
+    upcoming: Vec<Track> = []
+    /// Every track that ended, oldest first, up to `HISTORY`.
+    played: Vec<Track> = []
+    repeat: Repeat = Repeat.Off
+    autoplay: Autoplay = Autoplay.Off
+}
+
+/// 0 when the track plays now, else its place in the queue.
+pub fn Queue.enqueue(mut q: Queue, t: Track) -> u64 {
+    if q.current is .None {
+        q.current = .Some(t.clone())
+        return 0
+    }
+    q.upcoming.push(t.clone())
+    q.upcoming.len()
+}
+
+pub fn Queue.advance(mut q: Queue, end: End) -> Next {
+    let .Some(done) = q.current.clone() else { return .Idle }
+    q.current = .None
+    if q.played.len() == HISTORY { let _ = try q.played.remove(0) }
+    q.played.push(done.clone())
+    if end == .Finished && q.repeat == .One {
+        q.current = .Some(done.clone())
+        return .Play(done)
+    }
+    if end != .Failed && q.repeat == .All { q.upcoming.push(done) }
+    if q.upcoming.len() > 0 {
+        let next: Track = q.upcoming[0].clone()
+        let _ = try q.upcoming.remove(0)
+        q.current = .Some(next.clone())
+        return .Play(next)
+    }
+    if q.autoplay == .Off { .Idle } else { .Related { mode: q.autoplay, played: q.played.clone() } }
+}
+
+/// What comes next if the current track finishes on its own.
+pub fn Queue.peek(q: Queue) -> Next {
+    let copy: Queue = q.clone()
+    copy.advance(.Finished)
+}
+
+pub fn Queue.view(q: Queue) -> str {
+    let s: str = "**Queue** (repeat: ${q.repeat.name()}, autoplay: ${q.autoplay.name()})\n"
+    s.push(match q.current { .Some(t) => "Playing: ${t.title}", .None => "(idle)" })
+    for i in 0..q.upcoming.len() {
+        if i == 10 {
+            s.push("\n...and ${q.upcoming.len() - 10} more")
+            break
+        }
+        s.push("\n${i + 1}. ${q.upcoming[i].title}")
+    }
+    s
+}

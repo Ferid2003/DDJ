@@ -1,0 +1,34 @@
+/// One HTTPS request, for YouTube, Deezer and Discord alike.
+namespace ddj
+
+/// No answer at all: DNS, TLS, a time limit.
+@derive(Show)
+pub struct NoAnswer { why: str }
+
+pub fn send(method: http.Method, url: str, headers: [(str, str)], body: str, ms: u64) -> http.ClientResponse needs { http.Client } fails { NoAnswer } {
+    try {
+        let req = http.ClientRequest.new(method, url)
+            .with_timeout(http.ClientTimeout { total_ms: ms })
+            .with_max_response_bytes(16_777_216)
+        if body != "" { req = req.with_json_body(body) }
+        for h in headers { req = req.with_header(h.0, h.1)? }
+        http.Client.execute(req)?
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail NoAnswer { why: "bad header" }
+        http.ClientError.Request { kind, .. } => fail NoAnswer { why: "$kind" }
+        http.ClientError.Response { kind, .. } => fail NoAnswer { why: "$kind" }
+    }
+}
+
+/// What a WebSocket had by the deadline.
+pub enum Heard { Event(http.WsEvent), Quiet, Gone }
+
+/// The next WebSocket event before `by`. A quiet socket is no error, unlike in `next_event`.
+pub fn hear(mut ws: http.WsConn, by: u64) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { http.WsConnError } {
+    try {
+        if ws.next_event(by)? is .Some(ev) { .Event(ev.clone()) } else { .Gone }
+    } catch {
+        http.WsConnError.Transport(http.FetchError.Timeout { .. }) => .Quiet
+        _ => ?
+    }
+}

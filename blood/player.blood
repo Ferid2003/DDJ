@@ -1,0 +1,203 @@
+/// One player per server: the queue, what plays now and the look-ahead for what plays next.
+/// Nothing here waits: lookups, downloads and messages leave as jobs, and come back under the lock.
+namespace ddj
+
+priv const SECOND: u64 = 1_000_000_000
+priv const EMPTY_AFTER_JOIN: u64 = 60 * SECOND
+priv const EMPTY_AFTER_LEAVE: u64 = 10 * SECOND
+
+@derive(Eq)
+pub enum Phase { Joining, Live, Leaving, Failed { why: str } }
+
+pub enum Cmd {
+    /// The queue was empty and this track now is its current one.
+    Start(Track)
+    Skip
+    Stop
+    /// Autoplay lookup result; ignored unless `epoch` is still current.
+    Related { epoch: u64, track: Option<Track> }
+    /// Humans in the bot's voice channel.
+    Occupancy(u64)
+}
+
+/// The lookup for what comes next, started while the current track plays.
+pub struct Ahead {
+    id: u64
+    next: Next
+    found: Option<(Track, Audio)> = Option.None
+}
+
+/// Opus packets on their way from the download to the call.
+pub struct Stream {
+    packets: Vec<Vec<u8>> = []
+    /// No more packets will come.
+    done: bool = false
+    failed: bool = false
+}
+
+pub struct Player {
+    guild: u64
+    voice: u64
+    text: u64
+    phase: Phase = Phase.Joining
+    queue: Queue = Queue {}
+    inbox: Vec<Cmd> = []
+    /// Bumped on every playback change, so a stale download or autoplay lookup is dropped.
+    epoch: u64 = 0
+    playing: bool = false
+    stream: Stream = Stream {}
+    ahead: Option<Ahead> = Option.None
+    lookups: u64 = 0
+    leave_at: Option<u64> = Option.None
+    /// The queue or a mode changed, so what comes next may have too.
+    changed: bool = false
+}
+
+/// What a step asks of the rest of the bot.
+pub struct Asks { says: Vec<str> = [], jobs: Vec<Job> = [] }
+
+/// Handles everything in the inbox. True when the player is to stop.
+pub fn Player.step(mut p: Player, now: u64, mut asks: Asks) -> bool {
+    let inbox: Vec<Cmd> = std.mem.replace(mut p.inbox, [])
+    if inbox.len() > 0 { p.changed = true }
+    for cmd in inbox {
+        match cmd {
+            .Stop => return true
+            .Start(track) => p.play(track, .None, mut asks)
+            .Skip => {
+                if p.queue.current is .Some(_) {
+                    let next: Next = p.queue.advance(.Skipped)
+                    p.go(next, mut asks)
+                }
+            }
+            .Related { epoch, track } => {
+                if epoch == p.epoch {
+                    if track is .Some(t) {
+                        p.autoplay(t, .None, mut asks)
+                    } else {
+                        asks.says.push("Queue finished, found nothing related to autoplay.")
+                    }
+                }
+            }
+            .Occupancy(n) => {
+                if n > 0 { p.leave_at = .None } else if p.leave_at is .None { p.leave_at = .Some(now + EMPTY_AFTER_LEAVE) }
+            }
+        }
+    }
+    if p.leave_at is .Some(at) && now >= at {
+        asks.says.push("Everyone left the call, leaving.")
+        return true
+    }
+    if p.changed { p.look_ahead(mut asks) }
+    false
+}
+
+/// The current song's stream ran out.
+pub fn Player.ended(mut p: Player, mut asks: Asks) {
+    let failed: bool = p.stream.failed
+    p.playing = false
+    if failed && p.queue.current is .Some(t) { asks.says.push("Could not play **${t.title}**, skipping.") }
+    let next: Next = p.queue.advance(if failed { .Failed } else { .Finished })
+    p.go(next, mut asks)
+    p.look_ahead(mut asks)
+}
+
+/// Starts looking up what comes next, unless that lookup already runs.
+priv fn Player.look_ahead(mut p: Player, mut asks: Asks) {
+    p.changed = false
+    let next: Next = p.queue.peek()
+    if p.ahead is .Some(a) && a.next == next { return }
+    if next == .Idle {
+        p.ahead = .None
+        return
+    }
+    p.lookups += 1
+    asks.jobs.push(.Ahead { guild: p.guild, id: p.lookups, next: next.clone() })
+    p.ahead = .Some(Ahead { id: p.lookups, next })
+}
+
+/// Carries out `next`. A finished look-ahead for it saves the wait; an unfinished one is left alone.
+priv fn Player.go(mut p: Player, next: Next, mut asks: Asks) {
+    let ready: Option<(Track, Audio)> = .None
+    if p.ahead is .Some(a) && a.next == next && a.found is .Some(f) { ready = .Some(f.clone()) }
+    if ready is .Some(_) { p.ahead = .None }
+    match next {
+        .Play(t) => {
+            p.play(t, if ready is .Some(f) { .Some(f.1.clone()) } else { .None }, mut asks)
+            asks.says.push("Now playing: **${t.title}**")
+        }
+        .Related { mode, played } => {
+            if ready is .Some(f) {
+                p.autoplay(f.0, .Some(f.1.clone()), mut asks)
+            } else {
+                p.halt()
+                asks.jobs.push(.Related { guild: p.guild, epoch: p.epoch, mode, played: played.clone() })
+            }
+        }
+        .Idle => {
+            p.halt()
+            asks.says.push("Queue finished.")
+        }
+    }
+}
+
+priv fn Player.autoplay(mut p: Player, t: Track, audio: Option<Audio>, mut asks: Asks) {
+    let _ = p.queue.enqueue(t)
+    p.play(t, audio, mut asks)
+    asks.says.push("Autoplay: **${t.title}**")
+}
+
+priv fn Player.play(mut p: Player, t: Track, audio: Option<Audio>, mut asks: Asks) {
+    p.halt()
+    p.playing = true
+    asks.jobs.push(.Stream { guild: p.guild, epoch: p.epoch, track: t.clone(), audio: audio.clone() })
+}
+
+priv fn Player.halt(mut p: Player) {
+    p.epoch += 1
+    p.playing = false
+    p.stream = Stream {}
+}
+
+test "a look-ahead that is ready plays at once, and a stale autoplay answer is dropped" {
+    let p = Player { guild: 1, voice: 2, text: 3 }
+    let asks = Asks {}
+    p.queue.autoplay = .Artist
+    let a: Track = track("a", "A", "", .None)
+    assert p.queue.enqueue(a) == 0
+    p.inbox.push(.Start(a.clone()))
+    assert !p.step(0, mut asks)
+    // The download, and the search for what follows.
+    assert asks.jobs.len() == 2 && p.playing && p.epoch == 1
+    let b: Track = track("b", "B", "", .None)
+    if p.ahead.clone() is .Some(x) { p.ahead = .Some(Ahead { found: .Some((b.clone(), Audio { url: "u", bytes: 1 })), ..x }) }
+    p.stream.done = true
+    p.ended(mut asks)
+    assert asks.says == ["Autoplay: **B**"] && p.queue.current == Option.Some(b) && p.playing
+    // The next one is not ready: playback stops and a lookup starts; an old answer changes nothing.
+    p.inbox.push(.Skip)
+    p.inbox.push(.Related { epoch: 1, track: .Some(a.clone()) })
+    assert !p.step(0, mut asks)
+    assert !p.playing && p.queue.current is .None
+    p.inbox.push(.Related { epoch: p.epoch, track: .None })
+    assert !p.step(0, mut asks)
+    assert asks.says[1] == "Queue finished, found nothing related to autoplay."
+}
+
+test "a failed song is named and skipped, and an empty call is left after ten seconds" {
+    let p = Player { guild: 1, voice: 2, text: 3 }
+    let asks = Asks {}
+    let a: Track = track("a", "A", "", .None)
+    let _ = p.queue.enqueue(a)
+    p.inbox.push(.Start(a.clone()))
+    assert !p.step(0, mut asks)
+    p.stream.failed = true
+    p.ended(mut asks)
+    assert asks.says == ["Could not play **A**, skipping.", "Queue finished."]
+    p.inbox.push(.Occupancy(0))
+    assert !p.step(5, mut asks)
+    p.inbox.push(.Occupancy(1))
+    assert !p.step(20 * SECOND, mut asks)
+    p.inbox.push(.Occupancy(0))
+    assert !p.step(20 * SECOND, mut asks) && !p.step(29 * SECOND, mut asks) && p.step(30 * SECOND, mut asks)
+}
