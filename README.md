@@ -71,8 +71,9 @@ cargo run --release
 without yt-dlp, deno or libopus. It is an experiment, and the Rust bot above is the one to use.
 
 **It is not a 1:1 copy.** It follows the Rust bot as of commit `f2d970b`, so it lacks what came later, such as
-autoplay in English only and `/autoplay` starting a song by itself. It plays only YouTube links, and its TLS library is
-unaudited. [`blood/README.md`](blood/README.md) lists the differences.
+autoplay in English only, `/autoplay` starting a song by itself, and the fallback when YouTube refuses an audio file.
+`/play` takes search words or a link, as in the Rust bot, but links to sites other than YouTube don't work. Its TLS and
+encryption are unaudited. [`blood/README.md`](blood/README.md) lists the differences.
 
 | | Rust (`f2d970b`) | Blood |
 | --- | --- | --- |
@@ -84,12 +85,16 @@ unaudited. [`blood/README.md`](blood/README.md) lists the differences.
 | Starting a song: peak memory | 393 MB | 21.5 MB |
 | Starting a song: CPU time | 6.2 s | 0.4 s |
 
+Memory counts the bot and the programs it starts. "Starting a song" is the lookup, joining the call and the first 8 s of
+playing; its CPU time is work done, not how long you wait.
+
 **These numbers are a rough indication, not proof. There are not enough tests to back them up:**
 
-- Each bot was measured once, with one song: about 20 s idle and 45 s playing, on an x86-64 PC and not a Raspberry Pi.
+- Each bot was measured once, with one song given as a link, so searching was not measured: about 20 s idle and 45 s
+  playing, on an x86-64 PC and not a Raspberry Pi.
 - Small test programs drove each bot's player. They are not in this repository, so the numbers can't be reproduced from it.
 - The Rust side is an older commit. Its song start and Docker image have changed since, so those rows may no longer hold.
-- It ran the PC's own yt-dlp and deno, not the ones in the image. Both count towards its memory and CPU time.
+- The Rust bot ran the PC's own yt-dlp and deno, not the ones in the image. Both count towards its memory and CPU time.
 
 ## Tests
 
