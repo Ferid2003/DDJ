@@ -1,0 +1,284 @@
+/// Which upload to play: title and artist rules, Deezer lookups, search and autoplay picks.
+namespace ddj
+
+pub fn track(id: str, title: str, channel: str, secs: Option<u64>) -> Track {
+    let shown: str = if title == "" { "Unknown" } else { title.clone() }
+    Track { url: "https://www.youtube.com/watch?v=$id", id: id.clone(), artist: artist_of(shown, channel), title: shown, secs }
+}
+
+/// Deezer answers found so far, by video id: Mixes share most songs, so genre mode asks for the same ones again.
+/// ponytail: never evicted, about 100 bytes a video. Cap it if a bot ever runs genre mode for weeks.
+pub service Memory {
+    fn recall(id: str) -> Option<Deezer>
+    fn keep(id: str, d: Deezer)
+}
+
+pub layer Memory.Live: Memory {
+    let cache: Shared<Mutex<Map<str, Deezer>>> = Shared.new_mutex<Map<str, Deezer>>(Map.new())
+    fn recall(id: str) -> Option<Deezer> {
+        Shared.with_mutex(cache) { mut m => if m.get_view_str(id) is .Some(d) { Option.Some(d.to_owned()) } else { Option<Deezer>.None } }
+    }
+    fn keep(id: str, d: Deezer) { Shared.with_mutex(cache) { mut m => m.insert(id.clone(), d.clone()) } }
+}
+
+pub layer Memory.None: Memory {
+    fn recall(_id: str) -> Option<Deezer> { .None }
+    fn keep(_id: str, _d: Deezer) {}
+}
+
+/// A URL's video, or the first of a search's top 10 that is the Deezer record of the song searched for, else the
+/// first: the top result is often the music video, whose skits or longer cut are not the record.
+pub fn resolve(query: str) -> Option<Track> needs { http.Client, std.sys.Clock, std.tasks.Tasks, Log } {
+    if query.starts_with("https://") || query.starts_with("http://") { return open_link(query) }
+    // Both at once; the time limit keeps a slow Deezer off /play.
+    let (found, d): (Vec<Track>, Option<Deezer>) = scope {
+        let deezer: std.tasks.Task<Option<Deezer>, std.tasks.NoError> = fork { search_deezer(query, 2000) }
+        let found: Vec<Track> = search(query, 10)
+        (found, std.tasks.Task.join_ok(move deezer))
+    }
+    if d is .Some(want) {
+        for t in found { if is_record(t, want) { return .Some(t.clone()) } }
+    }
+    if found.len() > 0 { .Some(found[0].clone()) } else { .None }
+}
+
+/// `t` is an upload of `d`'s song: by its artist and named after it.
+priv fn of_song(t: Track, d: Deezer) -> bool {
+    main_artist(t.artist) == main_artist(d.artist) && same_song(words(d.title), words(t.title))
+}
+
+/// `t` is `d`'s record: an upload of its song as long as the record, give or take `SAME_LENGTH`.
+priv fn is_record(t: Track, d: Deezer) -> bool {
+    let .Some(s) = t.secs else { return false }
+    of_song(t, d) && s <= d.secs + SAME_LENGTH && d.secs <= s + SAME_LENGTH
+}
+
+/// The record of `t`'s song when `t` is another cut of it, such as a music video with a skit or a remix. Keeps `t`
+/// when Deezer matched another song (a cover, a karaoke take) or YouTube's top 10 has no record.
+priv fn record(t: Track, played: Vec<Track>) -> Track needs { http.Client, std.sys.Clock, Log, Memory } {
+    let .Some(d) = deezer(t) else { return t.clone() }
+    if !of_song(t, d) || is_record(t, d) { return t.clone() }
+    for r in search("${d.artist} ${d.title}", 10) {
+        if is_record(r, d) && is_new(r, played) { return r.clone() }
+    }
+    t.clone()
+}
+
+/// A song for autoplay to play after `played`, never one of them. `played` must end with the song that just ended.
+/// - Artist: by the last song's artist, from its YouTube Mix, else from a search for the artist.
+/// - Genre: with the last song's Deezer genre, from the Mix of the last song, else of the two before it.
+/// - Random: any song whose artist none of the last `RECENT` songs had, from the same Mixes as Genre.
+///
+/// Each pick shares the last song's artist or genre, so a whole session stays on the first one. It plays the
+/// song's record, not a Mix's music video cut.
+pub fn related(mode: Autoplay, played: Vec<Track>) -> Option<Track> needs { http.Client, std.sys.Clock, std.sys.Random, Log, Memory } {
+    if pick(mode, played) is .Some(t) { .Some(record(t, played)) } else { .None }
+}
+
+priv fn pick(mode: Autoplay, played: Vec<Track>) -> Option<Track> needs { http.Client, std.sys.Clock, std.sys.Random, Log, Memory } {
+    if played.len() == 0 || mode == .Off { return .None }
+    let last: Track = played[played.len() - 1].clone()
+    if mode == .Artist {
+        let who: str = main_artist(last.artist)
+        for t in mix(last, played) { if main_artist(t.artist) == who { return .Some(t.clone()) } }
+        for t in songs(search(who, 50)) {
+            if main_artist(t.artist) == who && is_new(t, played) { return .Some(t.clone()) }
+        }
+        return .None
+    }
+    let want: str = ""
+    if mode == .Genre {
+        let .Some(d) = deezer(last) else { return .None }
+        want = d.genre
+    }
+    for back in 0..MIXES {
+        if back >= played.len() { break }
+        let fresh: Vec<Track> = []
+        for t in mix(played[played.len() - 1 - back], played) {
+            if mode == .Genre {
+                if deezer(t) is .Some(d) && d.genre == want { return .Some(t.clone()) }
+            } else if new_artist(t, played) {
+                fresh.push(t.clone())
+            }
+        }
+        if fresh.len() > 0 {
+            let i: u64 = std.rand.below(std.rand.Bound(fresh.len())) ?? 0
+            return .Some(fresh[i].clone())
+        }
+    }
+    .None
+}
+
+/// Played songs whose Mixes Genre and Random mode look through, newest first, before giving up.
+priv const MIXES: u64 = 3
+
+/// The songs of `seed`'s YouTube Mix that `played` has not had.
+priv fn mix(seed: Track, played: Vec<Track>) -> Vec<Track> needs { http.Client, Log } {
+    let found: Vec<Track> = songs(mix_of(seed.id))
+    found.retain { t => is_new(t, played) }
+    found
+}
+
+/// Only songs of 1 to 12 minutes, so no long mix or live stream.
+priv fn songs(move all: Vec<Track>) -> Vec<Track> {
+    all.retain { t => t.secs is .Some(s) && s >= 60 && s <= 720 }
+    all
+}
+
+/// Songs Random mode skips an artist for.
+priv const RECENT: u64 = 10
+
+/// Not by the artist of any of the last `RECENT` played songs.
+priv fn new_artist(t: Track, played: Vec<Track>) -> bool {
+    let a: str = main_artist(t.artist)
+    for back in 0..RECENT {
+        if back < played.len() && main_artist(played[played.len() - 1 - back].artist) == a { return false }
+    }
+    true
+}
+
+/// The first credited artist, as a key: "The Weeknd, JENNIE" and "Weeknd" are both "weeknd", "AC/DC" is "acdc".
+pub fn main_artist(artist: str) -> str {
+    let a: str = artist.lower()
+    let end: u64 = a.len()
+    for sep in [",", " & ", " x ", " feat", " ft.", " ft ", " with "] {
+        let i: u64 = a.find(sep) ?? end
+        if i < end { end = i }
+    }
+    let first: str = a[0..end].trim()
+    let bare: str = first.strip_prefix("the ") ?? first
+    let out: str = ""
+    for c in bare.chars() { if std.text.is_alphanumeric(c) { out.push_char(c) } }
+    out
+}
+
+/// "Artist - Song" credits the artist; a bare title credits the channel, minus what YouTube or labels append.
+priv fn artist_of(title: str, channel: str) -> str {
+    if split_title(title) is .Some(p) { return p.0.trim() }
+    let c: str = channel.trim()
+    for suffix in [" - Topic", "VEVO", "Official", "Music"] { c = (c.strip_suffix(suffix) ?? c.clone()).trim_end() }
+    c
+}
+
+/// Artist and song.
+priv fn split_title(title: str) -> Option<(str, str)> {
+    for dash in [" - ", " – "] {
+        let at: u64 = title.find(dash) ?? title.len()
+        if at < title.len() { return .Some((title[0..at].clone(), title[at + dash.len()..title.len()].clone())) }
+    }
+    .None
+}
+
+/// Neither the same video nor another upload of the same song.
+priv fn is_new(t: Track, played: Vec<Track>) -> bool {
+    let ours: Vec<str> = song_words(t.title)
+    let all: Vec<str> = words(t.title)
+    for p in played {
+        if p.id == t.id || same_song(ours, words(p.title)) || same_song(song_words(p.title), all) { return false }
+    }
+    true
+}
+
+/// Every word of one title's song is in the other title: "bury a friend" is "Billie Eilish - bury a friend (Live
+/// 2019)", and "Queen - We Will Rock You" is "WE WILL ROCK YOU - QUEEN ROCK MONTREAL 1981".
+// ponytail: title heuristic. It misses re-uploads with extra words on both sides and skips a different song
+// whose words contain a played one's, both cheap with 24 candidates. Compare durations if either bites.
+priv fn same_song(song: Vec<str>, title: Vec<str>) -> bool {
+    for w in song { if !title.contains(w) { return false } }
+    song.len() > 0
+}
+
+/// The song's words: the title after "Artist - ".
+/// Dropping the artist matches covers and live takes ("David Gilmour - High Hopes" is "Pink Floyd - High Hopes").
+priv fn song_words(title: str) -> Vec<str> {
+    if split_title(title) is .Some(p) { words(p.1) } else { words(title) }
+}
+
+/// Lowercase words outside brackets, without numbers or words every upload adds, in order.
+priv fn words(text: str) -> Vec<str> {
+    let noise: Vec<str> = [
+        "official", "video", "music", "audio", "lyrics", "lyric", "live", "hd", "4k", "remastered", "remaster",
+        "full", "ft", "feat", "by", "version", "vertical",
+    ]
+    let out: Vec<str> = []
+    let word: str = ""
+    let digits: bool = true
+    let depth: u64 = 0
+    let ended: str = "$text "
+    for c in ended.lower().chars() {
+        let s: str = ""
+        s.push_char(c)
+        if s == "(" || s == "[" {
+            depth += 1
+        } else if s == ")" || s == "]" {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 && std.text.is_alphanumeric(c) {
+            if !(s.len() == 1 && s.byte(0) >= '0' && s.byte(0) <= '9') { digits = false }
+            word.push(s)
+        } else if depth == 0 {
+            if word != "" && !digits && !noise.contains(word) { out.push(word) }
+            word = ""
+            digits = true
+        }
+    }
+    // An unclosed bracket hides the space added above.
+    if word != "" && !digits && !noise.contains(word) { out.push(word) }
+    out
+}
+
+/// Seconds an upload may differ from the Deezer record and still be it: the official videos that are the record
+/// ran up to 6 s longer, the shortest skit seen added 10 s (2026-12-15).
+pub const SAME_LENGTH: u64 = 8
+
+/// Deezer's best match for a track. Deezer is free and keyless, and allows 50 requests per 5 s.
+@derive(Eq, Show)
+pub struct Deezer {
+    artist: str
+    title: str
+    /// The primary genre of the album the song is on, as Deezer files it: "Rock", "Pop", "Electro".
+    genre: str
+    /// The record's length.
+    secs: u64
+}
+
+/// Looks the track's artist and song up on Deezer, then the genre of the album it came on.
+pub fn deezer(t: Track) -> Option<Deezer> needs { http.Client, std.sys.Clock, Log, Memory } {
+    if Memory.recall(t.id) is .Some(d) { return .Some(d.clone()) }
+    let .Some(d) = search_deezer("${t.artist} ${std.text.join(song_words(t.title), " ")}", 60_000) else { return .None }
+    Memory.keep(t.id, d)
+    .Some(d)
+}
+
+/// Deezer's best match for a search, such as "queen bohemian rhapsody", if it answers within `ms`.
+pub fn search_deezer(q: str, ms: u64) -> Option<Deezer> needs { http.Client, std.sys.Clock, Log } {
+    let by: u64 = std.sys.Clock.now() + ms * 1_000_000
+    let query: str = ""
+    std.url.encode_component(mut query, q)
+    let .Some(found) = ask_deezer("https://api.deezer.com/search?limit=1&q=$query", by) else { return .None }
+    let .Some(hit) = dig(found, "data.0") else { return .None }
+    let .Some(id) = dig(hit, "album.id") else { return .None }
+    let .Some(album) = ask_deezer("https://api.deezer.com/album/${id.as_u64() ?? 0}", by) else { return .None }
+    let .Some(secs) = dig(hit, "duration") else { return .None }
+    let d = Deezer { artist: text(hit, "artist.name"), title: text(hit, "title"), genre: text(album, "genres.data.0.name"), secs: secs.as_u64() ?? 0 }
+    if d.artist == "" || d.title == "" || d.genre == "" { .None } else { .Some(d) }
+}
+
+/// A Deezer API response, waiting out its quota (code 4) a few times.
+priv fn ask_deezer(url: str, by: u64) -> Option<std.json.Value> needs { http.Client, std.sys.Clock, Log } {
+    for _ in 0..4u64 {
+        let now: u64 = std.sys.Clock.now()
+        if now >= by { return .None }
+        let v: std.json.Value = try {
+            let r = send(.Get, url, [], "", (by - now) / 1_000_000 + 1)?
+            std.json.Value.parse_bytes(r.body)?
+        } catch {
+            std.json.Bad { .. } => return .None
+            NoAnswer { why } => { warn("deezer: $why"); return .None }
+        }
+        let quota: bool = dig(v, "error.code") is .Some(c) && c.as_u64() == Option.Some(4)
+        if !quota { return .Some(v) }
+        std.sys.Clock.sleep(std.time.seconds(2))
+    }
+    warn("deezer quota exceeded: $url")
+    .None
+}

@@ -1,0 +1,1225 @@
+/// The part of MLS (RFC 9420) that Discord's DAVE voice encryption uses: one ciphersuite
+/// (DHKEM P-256, AES-128-GCM, SHA-256, ECDSA P-256), basic credentials, plaintext handshakes, and
+/// Add and Remove proposals that Discord sends as the group's external sender.
+/// ponytail: Update, PSK, ReInit and GroupContextExtensions proposals are refused; DAVE never sends them.
+namespace ddj.mls
+
+/// A message that does not parse, does not verify, or does not fit the group.
+@derive(Show)
+pub struct Bad { why: str }
+
+priv const NONE_LEAF: u64 = 18446744073709551615
+
+// Wire helpers. Lengths are the QUIC-style integers of RFC 9420 section 2.1.2.
+
+priv fn put_len(mut w: std.bytes.Bytes, n: u64) {
+    if n < 64 {
+        w.push_byte(n.to_u8())
+    } else if n < 16384 {
+        w.push_u16_be((n | 0x4000).to_u16())
+    } else {
+        w.push_u32_be((n | 0x8000_0000).to_u32())
+    }
+}
+
+priv fn put(mut w: std.bytes.Bytes, xs: [u8]) {
+    put_len(mut w, xs.len())
+    w.push_bytes(xs)
+}
+
+priv fn take(d: [u8], mut at: u64, n: u64) -> [u8] fails { Bad } {
+    if n > d.len() - at { fail Bad { why: "message is cut short" } }
+    let from: u64 = at
+    at += n
+    d[from..from + n]
+}
+
+priv fn num(d: [u8], mut at: u64, n: u64) -> u64 fails { Bad } {
+    let x: u64 = 0
+    for b in take(d, mut at, n)? { x = (x << 8) | b.to_u64() }
+    x
+}
+
+priv fn len_of(d: [u8], mut at: u64) -> u64 fails { Bad } {
+    let first: u64 = num(d, mut at, 1)?
+    let rest: u64 = first & 63
+    match first >> 6 {
+        0 => rest
+        1 => (rest << 8) | num(d, mut at, 1)?
+        2 => (rest << 24) | num(d, mut at, 3)?
+        _ => fail Bad { why: "bad length" }
+    }
+}
+
+priv fn vec_of(d: [u8], mut at: u64) -> [u8] fails { Bad } {
+    let n: u64 = len_of(d, mut at)?
+    take(d, mut at, n)?
+}
+
+priv fn expect(ok: bool, why: str) fails { Bad } {
+    if !ok { fail Bad { why: why.clone() } }
+}
+
+priv fn key32(v: [u8]) -> [u8; 32] fails { Bad } {
+    expect(v.len() == 32, "a key is not 32 bytes")?
+    let a: [u8; 32] = [0; 32]
+    for i in 0..32u64 { a[i] = v[i] }
+    a
+}
+
+// Key derivation, signatures and HPKE.
+
+priv fn labelled(label: str, content: [u8]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    let full: Vec<u8> = std.bytes.of_str("MLS 1.0 $label")
+    put(mut w, full)
+    put(mut w, content)
+    w.into_vec()
+}
+
+/// ExpandWithLabel, also used by DAVE's per-sender key ratchet.
+pub fn expand(secret: [u8], label: str, context: [u8], n: u64) -> Vec<u8> fails { Bad } {
+    let w = std.bytes.Bytes.new()
+    w.push_u16_be(n.to_u16())
+    let rest: Vec<u8> = labelled(label, context)
+    w.push_bytes(rest)
+    try { std.crypto.hkdf_sha256_expand(secret, w.view_of(), n)? } catch { _ => fail Bad { why: "key derivation failed" } }
+}
+
+priv fn derive(secret: [u8], label: str) -> Vec<u8> fails { Bad } { expand(secret, label, [], 32)? }
+
+priv fn hash(d: [u8]) -> Vec<u8> { std.crypto.sha256(d).to_vec() }
+
+priv fn ref_hash(label: str, value: [u8]) -> Vec<u8> {
+    hash(labelled(label, value))
+}
+
+priv fn sign(key: [u8; 32], label: str, content: [u8]) -> Vec<u8> {
+    tls.ecdsa_p256_sign(key, hash(labelled(label, content)))
+}
+
+priv fn verify(point: [u8], label: str, content: [u8], sig: [u8]) fails { Bad } {
+    try {
+        tls.ecdsa_verify(tls.Curve.P256, point, hash(labelled(label, content)), sig)?
+    } catch { _ => fail Bad { why: "bad $label signature" } }
+}
+
+pub struct Pair { secret: [u8; 32], public: Vec<u8> }
+
+priv fn pair_of(secret: [u8; 32]) -> Pair {
+    let w = std.bytes.Bytes.new()
+    tls.p256_public(secret, mut w)
+    Pair { secret, public: w.into_vec() }
+}
+
+priv fn random32() -> [u8; 32] needs { std.sys.Random } fails { Bad } {
+    let v: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { _ => fail Bad { why: "no randomness" } }
+    key32(v)?
+}
+
+priv fn new_pair() -> Pair needs { std.sys.Random } fails { Bad } {
+    while true {
+        let k: [u8; 32] = random32()?
+        if tls.p256_scalar_valid(k) { return pair_of(k) }
+    }
+    fail Bad { why: "no key" }
+}
+
+priv const KEM: [u8; 5] = b"KEM\x00\x10"
+priv const HPKE: [u8; 10] = b"HPKE\x00\x10\x00\x01\x00\x01"
+
+priv fn hpke_extract(suite: [u8], salt: [u8], label: str, ikm: [u8]) -> [u8; 32] {
+    let w = std.bytes.Bytes.new()
+    w.push_str("HPKE-v1")
+    w.push_bytes(suite)
+    w.push_str(label)
+    w.push_bytes(ikm)
+    std.crypto.hkdf_sha256_extract(salt, w.view_of())
+}
+
+priv fn hpke_expand(suite: [u8], prk: [u8], label: str, info: [u8], n: u64) -> Vec<u8> fails { Bad } {
+    let w = std.bytes.Bytes.new()
+    w.push_u16_be(n.to_u16())
+    w.push_str("HPKE-v1")
+    w.push_bytes(suite)
+    w.push_str(label)
+    w.push_bytes(info)
+    try { std.crypto.hkdf_sha256_expand(prk, w.view_of(), n)? } catch { _ => fail Bad { why: "key derivation failed" } }
+}
+
+/// DHKEM's DeriveKeyPair.
+priv fn pair_from(ikm: [u8]) -> Pair fails { Bad } {
+    let prk: [u8; 32] = hpke_extract(KEM, [], "dkp_prk", ikm)
+    for i in 0..256u64 {
+        let k: [u8; 32] = key32(hpke_expand(KEM, prk, "candidate", [i.to_u8()], 32)?)?
+        if tls.p256_scalar_valid(k) { return pair_of(k) }
+    }
+    fail Bad { why: "no key" }
+}
+
+/// The AEAD key and nonce both sides reach: `ours` with `theirs`, for the message sent to `to`.
+priv fn hpke_keys(ours: [u8; 32], theirs: [u8], enc: [u8], to: [u8], info: [u8]) -> (Vec<u8>, Vec<u8>) fails { Bad } {
+    let dh = try { tls.p256_shared(ours, theirs)? } catch { _ => fail Bad { why: "bad public key" } }
+    let prk: [u8; 32] = hpke_extract(KEM, [], "eae_prk", dh.expose())
+    tls.Secret32.wipe(move dh)
+    let both = std.bytes.Bytes.new()
+    both.push_bytes(enc)
+    both.push_bytes(to)
+    let shared: Vec<u8> = hpke_expand(KEM, prk, "shared_secret", both.view_of(), 32)?
+    let context = std.bytes.Bytes.new()
+    context.push_byte(0)
+    context.push_bytes(hpke_extract(HPKE, [], "psk_id_hash", []))
+    context.push_bytes(hpke_extract(HPKE, [], "info_hash", info))
+    let secret: [u8; 32] = hpke_extract(HPKE, shared, "secret", [])
+    (hpke_expand(HPKE, secret, "key", context.view_of(), 16)?, hpke_expand(HPKE, secret, "base_nonce", context.view_of(), 12)?)
+}
+
+priv fn aead_seal(key: [u8], nonce: [u8], plain: [u8]) -> Vec<u8> fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_seal(key, nonce, [], plain, mut out)? } catch { _ => fail Bad { why: "encryption failed" } }
+    out.into_vec()
+}
+
+priv fn aead_open(key: [u8], nonce: [u8], sealed: [u8]) -> Vec<u8> fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    try { std.crypto.aes_gcm_open(key, nonce, [], sealed, mut out)? } catch { _ => fail Bad { why: "decryption failed" } }
+    out.into_vec()
+}
+
+/// EncryptWithLabel, written as an HPKECiphertext.
+priv fn seal_to(mut w: std.bytes.Bytes, to: [u8], label: str, context: [u8], plain: [u8]) needs { std.sys.Random } fails { Bad } {
+    let once: Pair = new_pair()?
+    let (key, nonce) = hpke_keys(once.secret, to, once.public, to, labelled(label, context))?
+    put(mut w, once.public)
+    put(mut w, aead_seal(key, nonce, plain)?)
+}
+
+priv fn open_with(ours: [u8; 32], label: str, context: [u8], enc: [u8], sealed: [u8]) -> Vec<u8> fails { Bad } {
+    let me: Pair = pair_of(ours)
+    let (key, nonce) = hpke_keys(ours, enc, enc, me.public, labelled(label, context))?
+    aead_open(key, nonce, sealed)?
+}
+
+// The ratchet tree, as the array of RFC 9420 appendix C. Leaf `i` is node `2 * i`.
+
+pub struct Leaf {
+    raw: Vec<u8>
+    /// Where the signature's length starts in `raw`.
+    signed: u64
+    key: Vec<u8>
+    sig_key: Vec<u8>
+    identity: Vec<u8>
+    source: u8
+    parent_hash: Vec<u8>
+}
+
+pub enum Node {
+    Blank
+    Leaf { leaf: Leaf }
+    Parent { key: Vec<u8>, parent_hash: Vec<u8>, unmerged: Vec<u64> }
+}
+
+priv fn read_leaf(d: [u8], mut at: u64) -> Leaf fails { Bad } {
+    let from: u64 = at
+    let key: Vec<u8> = vec_of(d, mut at)?.to_vec()
+    let sig_key: Vec<u8> = vec_of(d, mut at)?.to_vec()
+    expect(num(d, mut at, 2)? == 1, "not a basic credential")?
+    let identity: Vec<u8> = vec_of(d, mut at)?.to_vec()
+    for _ in 0..5u64 { let _ = vec_of(d, mut at)? }
+    let source: u64 = num(d, mut at, 1)?
+    let parent_hash: Vec<u8> = []
+    match source {
+        1 => { let _ = take(d, mut at, 16)? }
+        2 => ()
+        3 => { parent_hash = vec_of(d, mut at)?.to_vec() }
+        _ => fail Bad { why: "bad leaf source" }
+    }
+    let _ = vec_of(d, mut at)?
+    let signed: u64 = at - from
+    let _ = vec_of(d, mut at)?
+    Leaf { raw: d[from..at].to_vec(), signed, key, sig_key, identity, source: source.to_u8(), parent_hash }
+}
+
+priv fn verify_leaf(l: Leaf, gid: [u8], index: u64) fails { Bad } {
+    let at: u64 = l.signed
+    let sig: [u8] = vec_of(l.raw, mut at)?
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(l.raw.view_of()[0..l.signed])
+    if l.source != 1 {
+        put(mut w, gid)
+        w.push_u32_be(index.to_u32())
+    }
+    verify(l.sig_key, "LeafNodeTBS", w.view_of(), sig)?
+}
+
+/// Our leaf. `parent_hash` is given in a commit; a key package's leaf has a lifetime instead.
+priv fn make_leaf(user: u64, signer: Pair, key: [u8], parent_hash: Option<Vec<u8>>, gid: [u8], index: u64) -> Leaf fails { Bad } {
+    let w = std.bytes.Bytes.new()
+    put(mut w, key)
+    put(mut w, signer.public)
+    w.push_u16_be(1)
+    w.push_byte(8)
+    w.push_u64_be(user)
+    // Capabilities: MLS 1.0, ciphersuite 2, no extensions, no proposals, basic credentials.
+    w.push_bytes(b"\x02\x00\x01\x02\x00\x02\x00\x00\x02\x00\x01")
+    if parent_hash is .Some(ph) {
+        w.push_byte(3)
+        put(mut w, ph)
+    } else {
+        w.push_byte(1)
+        w.push_u64_be(0)
+        w.push_u64_be(18446744073709551615)
+    }
+    w.push_byte(0)
+    let tbs = std.bytes.Bytes.new()
+    tbs.push_bytes(w.view_of())
+    if parent_hash is .Some(_) {
+        put(mut tbs, gid)
+        tbs.push_u32_be(index.to_u32())
+    }
+    put(mut w, sign(signer.secret, "LeafNodeTBS", tbs.view_of()))
+    let raw: Vec<u8> = w.into_vec()
+    let at: u64 = 0
+    read_leaf(raw, mut at)?
+}
+
+priv fn level(x: u64) -> u64 {
+    let k: u64 = 0
+    while (x >> k) & 1 == 1 { k += 1 }
+    k
+}
+priv fn left(x: u64) -> u64 { x ^ (1 << (level(x) - 1)) }
+priv fn right(x: u64) -> u64 { x ^ (3 << (level(x) - 1)) }
+priv fn parent(x: u64) -> u64 {
+    let k: u64 = level(x)
+    (x | (1 << k)) ^ (((x >> (k + 1)) & 1) << (k + 1))
+}
+priv fn root(t: Vec<Node>) -> u64 { t.len() / 2 }
+/// Whether node `x` is at or below `p`.
+priv fn covers(p: u64, x: u64) -> bool {
+    let half: u64 = (1 << level(p)) - 1
+    x + half >= p && x <= p + half
+}
+/// The child of `p` that is not on the way to leaf node `x`.
+priv fn away(p: u64, x: u64) -> u64 { if x < p { right(p) } else { left(p) } }
+
+/// The parents of leaf node `x`, lowest first.
+priv fn direct(t: Vec<Node>, x: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let p: u64 = x
+    while p != root(t) {
+        p = parent(p)
+        out.push(p)
+    }
+    out
+}
+
+priv fn resolution(t: Vec<Node>, x: u64) -> Vec<u64> {
+    match t[x] {
+        .Leaf { .. } => [x]
+        .Parent { unmerged, .. } => {
+            let out: Vec<u64> = [x]
+            for l in unmerged { out.push(l * 2) }
+            out
+        }
+        .Blank => {
+            if level(x) == 0 { return [] }
+            let out: Vec<u64> = resolution(t, left(x))
+            out.append_copy(resolution(t, right(x)))
+            out
+        }
+    }
+}
+
+/// The direct path without the parents whose other side is empty.
+priv fn filtered(t: Vec<Node>, x: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in direct(t, x) {
+        if resolution(t, away(p, x)).len() > 0 { out.push(p) }
+    }
+    out
+}
+
+priv fn put_parent(mut w: std.bytes.Bytes, key: [u8], parent_hash: [u8], unmerged: Vec<u64>, without: Vec<u64>) {
+    put(mut w, key)
+    put(mut w, parent_hash)
+    let kept: Vec<u64> = []
+    for l in unmerged {
+        if !without.contains(l) { kept.push(l) }
+    }
+    put_len(mut w, kept.len() * 4)
+    for l in kept { w.push_u32_be(l.to_u32()) }
+}
+
+/// The tree hash of `x`, as if the leaves in `without` had never been added.
+priv fn tree_hash(t: Vec<Node>, x: u64, without: Vec<u64>) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    if level(x) == 0 {
+        w.push_byte(1)
+        w.push_u32_be((x / 2).to_u32())
+        if t[x] is .Leaf(leaf) && !without.contains(x / 2) {
+            w.push_byte(1)
+            w.push_bytes(leaf.raw)
+        } else {
+            w.push_byte(0)
+        }
+    } else {
+        w.push_byte(2)
+        if t[x] is .Parent { key, parent_hash, unmerged } {
+            w.push_byte(1)
+            put_parent(mut w, key, parent_hash, unmerged, without)
+        } else {
+            w.push_byte(0)
+        }
+        put(mut w, tree_hash(t, left(x), without))
+        put(mut w, tree_hash(t, right(x), without))
+    }
+    hash(w.view_of())
+}
+
+priv fn parent_hash_of(key: [u8], parent_hash: [u8], sibling: [u8]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    put(mut w, key)
+    put(mut w, parent_hash)
+    put(mut w, sibling)
+    hash(w.view_of())
+}
+
+/// Puts new keys on a committer's path and returns the parent hash its leaf must carry.
+priv fn set_path(mut t: Vec<Node>, x: u64, path: Vec<u64>, keys: Vec<Vec<u8>>) -> Vec<u8> {
+    for p in direct(t, x) { t[p] = Node.Blank }
+    let ph: Vec<u8> = []
+    for back in 0..path.len() {
+        let i: u64 = path.len() - 1 - back
+        let next: Vec<u8> = parent_hash_of(keys[i], ph, tree_hash(t, away(path[i], x), []))
+        t[path[i]] = Node.Parent { key: keys[i].clone(), parent_hash: move ph, unmerged: [] }
+        ph = next
+    }
+    ph
+}
+
+/// Every parent must be vouched for by the parent hash of a node below it (section 7.9.2).
+priv fn verify_parents(t: Vec<Node>) fails { Bad } {
+    for p in 0..t.len() {
+        if t[p] is .Parent { key, parent_hash, unmerged } {
+            let good: bool = false
+            for side in [left(p), right(p)] {
+                let want: Vec<u8> = parent_hash_of(key, parent_hash, tree_hash(t, if side < p { right(p) } else { left(p) }, unmerged))
+                let res: Vec<u64> = resolution(t, side)
+                for d in res {
+                    let has: bool = match t[d] {
+                        .Leaf(leaf) => leaf.source == 3 && leaf.parent_hash == want
+                        .Parent { parent_hash: ph, .. } => ph == want
+                        .Blank => false
+                    }
+                    if !has { continue }
+                    // What else the side resolves to must be exactly the leaves added since.
+                    let rest: Vec<u64> = []
+                    for r in res { if r != d { rest.push(r) } }
+                    let added: Vec<u64> = []
+                    for l in unmerged { if covers(side, l * 2) { added.push(l * 2) } }
+                    rest.sort()
+                    added.sort()
+                    if rest == added { good = true }
+                }
+            }
+            expect(good, "a tree node has no valid parent hash")?
+        }
+    }
+}
+
+priv fn add_leaf(mut t: Vec<Node>, leaf: Leaf) -> u64 fails { Bad } {
+    let free: u64 = NONE_LEAF
+    for x in 0..t.len() {
+        if t[x] is .Leaf(other) {
+            expect(other.sig_key != leaf.sig_key && other.key != leaf.key, "a member is added twice")?
+        } else if x % 2 == 0 && free == NONE_LEAF {
+            free = x
+        }
+    }
+    if free == NONE_LEAF {
+        free = t.len() + 1
+        for _ in 0..free { t.push(Node.Blank) }
+    }
+    t[free] = Node.Leaf(leaf.clone())
+    for p in direct(t, free) {
+        if t[p] is .Parent { key, parent_hash, unmerged } {
+            let more: Vec<u64> = unmerged.clone()
+            more.push(free / 2)
+            more.sort()
+            t[p] = Node.Parent { key: key.clone(), parent_hash: parent_hash.clone(), unmerged: more }
+        }
+    }
+    free
+}
+
+priv fn remove_leaf(mut t: Vec<Node>, x: u64) fails { Bad } {
+    expect(x < t.len() && t[x] is .Leaf { .. }, "the removed member is not in the group")?
+    t[x] = Node.Blank
+    for p in direct(t, x) { t[p] = Node.Blank }
+}
+
+/// Drops the right half of the tree while it is empty.
+priv fn shrink(mut t: Vec<Node>) {
+    while t.len() > 1 && resolution(t, right(root(t))).len() == 0 { t.truncate(root(t)) }
+}
+
+priv fn put_tree(mut w: std.bytes.Bytes, t: Vec<Node>) {
+    let end: u64 = t.len()
+    while end > 0 && t[end - 1] is .Blank { end -= 1 }
+    let b = std.bytes.Bytes.new()
+    for x in 0..end {
+        match t[x] {
+            .Blank => b.push_byte(0)
+            .Leaf(leaf) => {
+                b.push_u16_be(0x0101)
+                b.push_bytes(leaf.raw)
+            }
+            .Parent { key, parent_hash, unmerged } => {
+                b.push_u16_be(0x0102)
+                put_parent(mut b, key, parent_hash, unmerged, [])
+            }
+        }
+    }
+    put(mut w, b.view_of())
+}
+
+priv fn read_tree(d: [u8]) -> Vec<Node> fails { Bad } {
+    let at: u64 = 0
+    let all: [u8] = vec_of(d, mut at)?
+    let t: Vec<Node> = []
+    let i: u64 = 0
+    while i < all.len() {
+        if num(all, mut i, 1)? == 0 {
+            t.push(Node.Blank)
+            continue
+        }
+        let kind: u64 = num(all, mut i, 1)?
+        expect(kind == 1 + t.len() % 2, "a tree node is in the wrong place")?
+        if kind == 1 {
+            t.push(Node.Leaf(read_leaf(all, mut i)?))
+        } else {
+            let key: Vec<u8> = vec_of(all, mut i)?.to_vec()
+            let parent_hash: Vec<u8> = vec_of(all, mut i)?.to_vec()
+            let list: [u8] = vec_of(all, mut i)?
+            let unmerged: Vec<u64> = []
+            let j: u64 = 0
+            while j < list.len() { unmerged.push(num(list, mut j, 4)?) }
+            t.push(Node.Parent { key, parent_hash, unmerged })
+        }
+    }
+    expect(t.len() > 0 && !(t[t.len() - 1] is .Blank), "the tree is empty or has blanks at the end")?
+    let full: u64 = 1
+    while full < t.len() { full = full * 2 + 1 }
+    while t.len() < full { t.push(Node.Blank) }
+    for x in 0..t.len() {
+        if t[x] is .Parent { unmerged, .. } {
+            for l in unmerged {
+                expect(l * 2 < t.len() && covers(x, l * 2) && t[l * 2] is .Leaf { .. }, "bad unmerged leaf")?
+            }
+        }
+    }
+    t
+}
+
+// The group.
+
+priv struct Known { node: u64, secret: [u8; 32] }
+
+pub struct Group {
+    gid: Vec<u8>
+    epoch: u64
+    tree: Vec<Node>
+    me: u64
+    known: Vec<Known>
+    /// The group context's extensions, as they are on the wire.
+    extensions: Vec<u8>
+    confirmed: Vec<u8>
+    interim: Vec<u8>
+    init: Vec<u8>
+    membership: Vec<u8>
+    exporter: Vec<u8>
+}
+
+priv fn Group.context(g: Group) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_u32_be(0x0001_0002)
+    put(mut w, g.gid)
+    w.push_u64_be(g.epoch)
+    put(mut w, tree_hash(g.tree, root(g.tree), []))
+    put(mut w, g.confirmed)
+    put(mut w, g.extensions)
+    w.into_vec()
+}
+
+priv fn Group.learn(mut g: Group, node: u64, secret: [u8; 32]) {
+    g.known.retain { k => k.node != node }
+    g.known.push(Known { node, secret })
+}
+
+priv fn Group.forget_blank(mut g: Group) {
+    let kept: Vec<Known> = []
+    for k in g.known {
+        if k.node < g.tree.len() && !(g.tree[k.node] is .Blank) { kept.push(k.clone()) }
+    }
+    g.known = kept
+}
+
+/// Welcome secret and confirmation tag of the epoch that `joiner` opens; `g` gets its other secrets.
+priv fn Group.enter(mut g: Group, joiner: [u8]) -> (Vec<u8>, Vec<u8>) fails { Bad } {
+    let zero: [u8; 32] = [0; 32]
+    let member: [u8; 32] = std.crypto.hkdf_sha256_extract(joiner, zero)
+    let epoch: Vec<u8> = expand(member, "epoch", g.context(), 32)?
+    g.init = derive(epoch, "init")?
+    g.membership = derive(epoch, "membership")?
+    g.exporter = derive(epoch, "exporter")?
+    let tag: Vec<u8> = std.crypto.hmac_sha256(derive(epoch, "confirm")?, g.confirmed).to_vec()
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(g.confirmed)
+    put(mut w, tag)
+    g.interim = hash(w.view_of())
+    (derive(member, "welcome")?, tag)
+}
+
+priv fn Group.joiner(g: Group, commit_secret: [u8], context: [u8]) -> Vec<u8> fails { Bad } {
+    expand(std.crypto.hkdf_sha256_extract(g.init, commit_secret), "joiner", context, 32)?
+}
+
+/// MLS-Exporter.
+pub fn Group.secret_for(g: Group, label: str, context: [u8], n: u64) -> Vec<u8> fails { Bad } {
+    expand(derive(g.exporter, label)?, "exported", hash(context), n)?
+}
+
+pub fn Group.members(g: Group) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for n in g.tree {
+        if n is .Leaf(leaf) { out.push(user_of(leaf)) }
+    }
+    out
+}
+
+/// The Discord user id in a leaf's credential, or 0.
+priv fn user_of(l: Leaf) -> u64 {
+    let at: u64 = 0
+    if l.identity.len() == 8 { num(l.identity, mut at, 8) ?? 0 } else { 0 }
+}
+
+/// A path secret at `path[from]` gives every key above it; returns the commit secret.
+priv fn Group.climb(mut g: Group, path: Vec<u64>, from: u64, secret: [u8]) -> Vec<u8> fails { Bad } {
+    let s: Vec<u8> = secret.to_vec()
+    for i in from..path.len() {
+        let pair: Pair = pair_from(derive(s, "node")?)?
+        expect(g.tree[path[i]] is .Parent { key, .. } && key == pair.public, "a path secret does not match the tree")?
+        g.learn(path[i], pair.secret)
+        s = derive(s, "path")?
+    }
+    s
+}
+
+// Proposals.
+
+pub enum Change {
+    Add { package: Package }
+    Remove { node: u64 }
+}
+
+pub struct Package { raw: Vec<u8>, init: Vec<u8>, leaf: Leaf }
+
+pub struct Proposal { hash: Vec<u8>, change: Change }
+
+priv fn read_package(d: [u8], mut at: u64) -> Package fails { Bad } {
+    let from: u64 = at
+    expect(num(d, mut at, 4)? == 0x0001_0002, "a key package has another version or ciphersuite")?
+    let init: Vec<u8> = vec_of(d, mut at)?.to_vec()
+    let leaf: Leaf = read_leaf(d, mut at)?
+    let _ = vec_of(d, mut at)?
+    let signed: [u8] = d[from..at]
+    let sig: [u8] = vec_of(d, mut at)?
+    expect(leaf.source == 1 && init != leaf.key, "bad key package")?
+    verify_leaf(leaf, [], 0)?
+    verify(leaf.sig_key, "KeyPackageTBS", signed, sig)?
+    Package { raw: d[from..at].to_vec(), init, leaf }
+}
+
+priv fn read_change(d: [u8], mut at: u64) -> Change fails { Bad } {
+    match num(d, mut at, 2)? {
+        1 => Change.Add(read_package(d, mut at)?)
+        3 => Change.Remove(num(d, mut at, 4)? * 2)
+        _ => fail Bad { why: "unsupported proposal" }
+    }
+}
+
+/// Applies the removes, then the adds; returns the added leaf nodes, in order.
+priv fn Group.apply(mut g: Group, changes: Vec<Change>) -> Vec<u64> fails { Bad } {
+    for c in changes {
+        if c is .Remove(node) {
+            expect(node != g.me, "we are being removed")?
+            remove_leaf(mut g.tree, node)?
+        }
+    }
+    let added: Vec<u64> = []
+    for c in changes {
+        if c is .Add(package) { added.push(add_leaf(mut g.tree, package.leaf)?) }
+    }
+    shrink(mut g.tree)
+    g.forget_blank()
+    added
+}
+
+// Framing. All handshake messages are PublicMessages.
+
+/// A parsed PublicMessage: offsets into its bytes, which are kept by the caller.
+priv struct Framed {
+    epoch: u64
+    sender_type: u64
+    sender: u64
+    kind: u64
+    /// `d[start..body]` is the header, `d[body..signed]` the proposal or commit.
+    start: u64
+    body: u64
+    signed: u64
+    /// Just after the signature, and after the confirmation tag of a commit.
+    sig_end: u64
+    auth_end: u64
+}
+
+priv fn read_framed(d: [u8], mut at: u64, gid: [u8]) -> Framed fails { Bad } {
+    expect(num(d, mut at, 4)? == 0x0001_0001, "not a plaintext handshake message")?
+    let start: u64 = at
+    expect(std.bytes.eq(vec_of(d, mut at)?, gid), "a message for another group")?
+    let epoch: u64 = num(d, mut at, 8)?
+    let sender_type: u64 = num(d, mut at, 1)?
+    expect(sender_type == 1 || sender_type == 2, "unsupported sender")?
+    let sender: u64 = num(d, mut at, 4)?
+    let _ = vec_of(d, mut at)?
+    let kind: u64 = num(d, mut at, 1)?
+    let body: u64 = at
+    if kind == 2 {
+        let _ = read_change(d, mut at)?
+    } else if kind == 3 {
+        let _ = vec_of(d, mut at)?
+        if num(d, mut at, 1)? == 1 {
+            let _ = read_leaf(d, mut at)?
+            let _ = vec_of(d, mut at)?
+        }
+    } else {
+        fail Bad { why: "not a proposal or a commit" }
+    }
+    let signed: u64 = at
+    let _ = vec_of(d, mut at)?
+    let sig_end: u64 = at
+    if kind == 3 { let _ = vec_of(d, mut at)? }
+    Framed { epoch, sender_type, sender, kind, start, body, signed, sig_end, auth_end: at }
+}
+
+/// FramedContentTBS: what the sender signs.
+priv fn tbs_of(content: [u8], context: [u8]) -> Vec<u8> {
+    let w = std.bytes.Bytes.new()
+    w.push_u32_be(0x0001_0001)
+    w.push_bytes(content)
+    w.push_bytes(context)
+    w.into_vec()
+}
+
+priv fn joined(a: [u8], b: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = a.to_vec()
+    v.append_copy(b.to_vec())
+    v
+}
+
+/// Moves the transcript to a commit: its content and signature, as on the wire.
+priv fn Group.confirm(mut g: Group, content_and_sig: [u8]) {
+    let w = std.bytes.Bytes.new()
+    w.push_bytes(g.interim)
+    w.push_u16_be(1)
+    w.push_bytes(content_and_sig)
+    g.confirmed = hash(w.view_of())
+}
+
+// The session: what DAVE keeps between voice gateway messages.
+
+@derive(Copy, Eq)
+pub enum Status { Inactive, Pending, Awaiting, Active }
+
+priv struct Staged { message: Vec<u8>, group: Group }
+
+pub struct Commit { commit: Vec<u8>, welcome: Vec<u8> }
+
+pub struct Session {
+    user: u64
+    gid: Vec<u8>
+    signer: Pair
+    /// Private keys of the key package we last published.
+    init: Pair
+    leaf: Pair
+    package: Vec<u8>
+    external: Vec<u8> = []
+    group: Option<Group> = Option.None
+    status: Status = Status.Inactive
+    proposals: Vec<Proposal> = []
+    staged: Option<Staged> = Option.None
+    /// Whether an epoch has been entered, so that media can be encrypted.
+    ready: bool = false
+}
+
+pub fn Session.new(user: u64, channel: u64) -> Session needs { std.sys.Random } fails { Bad } {
+    let gid = std.bytes.Bytes.new()
+    gid.push_u64_be(channel)
+    Session { user, gid: gid.into_vec(), signer: new_pair()?, init: new_pair()?, leaf: new_pair()?, package: [] }
+}
+
+/// Starts over with a new identity, keeping Discord's external sender.
+pub fn Session.reset(mut s: Session) needs { std.sys.Random } fails { Bad } {
+    let external: Vec<u8> = s.external.clone()
+    let at: u64 = 0
+    s = Session.new(s.user, num(s.gid, mut at, 8)?)?
+    s.external = external
+    if s.external.len() > 0 { s.create()? }
+}
+
+/// Makes and keeps a new key package.
+pub fn Session.key_package(mut s: Session) -> Vec<u8> needs { std.sys.Random } fails { Bad } {
+    s.init = new_pair()?
+    s.leaf = new_pair()?
+    let w = std.bytes.Bytes.new()
+    w.push_u32_be(0x0001_0002)
+    put(mut w, s.init.public)
+    w.push_bytes(make_leaf(s.user, s.signer, s.leaf.public, .None, [], 0)?.raw)
+    w.push_byte(0)
+    let sig: Vec<u8> = sign(s.signer.secret, "KeyPackageTBS", w.view_of())
+    put(mut w, sig)
+    s.package = w.into_vec()
+    s.package.clone()
+}
+
+/// Takes the voice gateway's ExternalSender and opens a group with only us in it.
+pub fn Session.set_external(mut s: Session, sender: [u8]) needs { std.sys.Random } fails { Bad } {
+    expect(s.status != .Awaiting && s.status != .Active, "already in a group")?
+    let at: u64 = 0
+    let _ = vec_of(sender, mut at)?
+    expect(num(sender, mut at, 2)? == 1, "not a basic credential")?
+    let _ = vec_of(sender, mut at)?
+    expect(at == sender.len(), "bad external sender")?
+    s.external = sender.to_vec()
+    s.create()?
+}
+
+/// The group context's extensions: external_senders with the one sender.
+priv fn Session.extensions(s: Session) -> Vec<u8> {
+    let list = std.bytes.Bytes.new()
+    put(mut list, s.external)
+    let w = std.bytes.Bytes.new()
+    w.push_u16_be(5)
+    put(mut w, list.view_of())
+    w.into_vec()
+}
+
+priv fn Session.create(mut s: Session) needs { std.sys.Random } fails { Bad } {
+    let key: Pair = new_pair()?
+    let g = Group {
+        gid: s.gid.clone(),
+        epoch: 0,
+        tree: [Node.Leaf(make_leaf(s.user, s.signer, key.public, .None, [], 0)?)],
+        me: 0,
+        known: [Known { node: 0, secret: key.secret }],
+        extensions: s.extensions(),
+        confirmed: [],
+        interim: [],
+        init: [],
+        membership: [],
+        exporter: [],
+    }
+    let _ = g.enter(random32()?)?
+    s.group = .Some(g)
+    s.status = .Pending
+    s.proposals = []
+    s.staged = .None
+}
+
+/// Takes the payload of dave_mls_proposals. A returned commit is to be sent to the gateway.
+pub fn Session.on_proposals(mut s: Session, revoke: bool, payload: [u8], users: Vec<u64>) -> Option<Commit>
+    needs { std.sys.Random } fails { Bad }
+{
+    let .Some(g) = s.group.clone() else { fail Bad { why: "no group" } }
+    let at: u64 = 0
+    let d: [u8] = vec_of(payload, mut at)?
+    expect(at == payload.len(), "bytes after the proposals")?
+    let i: u64 = 0
+    while i < d.len() {
+        if revoke {
+            let gone: Vec<u8> = vec_of(d, mut i)?.to_vec()
+            s.proposals.retain { p => p.hash != gone }
+        } else {
+            let p: Proposal = s.read_proposal(g, d, mut i)?
+            if p.change is .Add(package) {
+                let who: u64 = user_of(package.leaf)
+                expect(users.contains(who), "a proposal adds $who, who is not in the call")?
+            }
+            s.proposals.push(p)
+        }
+    }
+    s.staged = .None
+    if s.proposals.len() == 0 {
+        if s.status == .Awaiting { s.status = if s.ready { .Active } else { .Pending } }
+        return .None
+    }
+    let (made, staged) = s.make_commit(g)?
+    s.staged = .Some(staged)
+    s.status = .Awaiting
+    .Some(made)
+}
+
+priv fn Session.read_proposal(s: Session, g: Group, d: [u8], mut i: u64) -> Proposal fails { Bad } {
+    let f: Framed = read_framed(d, mut i, g.gid)?
+    expect(f.kind == 2 && f.epoch == g.epoch, "not a proposal for this epoch")?
+    expect(f.sender_type == 2 && f.sender == 0, "a proposal that is not from Discord")?
+    let k: u64 = 0
+    let key: [u8] = vec_of(s.external, mut k)?
+    let j: u64 = f.signed
+    let sig: [u8] = vec_of(d, mut j)?
+    verify(key, "FramedContentTBS", tbs_of(d[f.start..f.signed], []), sig)?
+    let b: u64 = f.body
+    let change: Change = read_change(d, mut b)?
+    let w = std.bytes.Bytes.new()
+    w.push_u16_be(1)
+    w.push_bytes(d[f.start..f.auth_end])
+    Proposal { hash: ref_hash("Proposal Reference", w.view_of()), change }
+}
+
+/// Commits to every stored proposal, always with a new path for us.
+priv fn Session.make_commit(s: Session, old: Group) -> (Commit, Staged) needs { std.sys.Random } fails { Bad } {
+    let g: Group = old.clone()
+    let changes: Vec<Change> = []
+    for p in s.proposals { changes.push(p.change.clone()) }
+    let added: Vec<u64> = g.apply(changes)?
+    let path: Vec<u64> = filtered(g.tree, g.me)
+
+    // New keys for the path, then a leaf that vouches for them.
+    let first: [u8; 32] = random32()?
+    let secrets: Vec<Vec<u8>> = [first.to_vec()]
+    let keys: Vec<Vec<u8>> = []
+    for i in 0..path.len() {
+        let pair: Pair = pair_from(derive(secrets[i], "node")?)?
+        keys.push(pair.public.clone())
+        secrets.push(derive(secrets[i], "path")?)
+    }
+    let ph: Vec<u8> = set_path(mut g.tree, g.me, path, keys)
+    let own: Pair = new_pair()?
+    let leaf: Leaf = make_leaf(s.user, s.signer, own.public, .Some(ph), g.gid, g.me / 2)?
+    let leaf_raw: Vec<u8> = leaf.raw.clone()
+    g.tree[g.me] = Node.Leaf(move leaf)
+    g.forget_blank()
+    g.learn(g.me, own.secret)
+    let commit_secret: Vec<u8> = g.climb(path, 0, first)?
+    g.epoch += 1
+    let provisional: Vec<u8> = g.context()
+
+    let nodes = std.bytes.Bytes.new()
+    for i in 0..path.len() {
+        put(mut nodes, keys[i])
+        let sealed = std.bytes.Bytes.new()
+        for r in resolution(g.tree, away(path[i], g.me)) {
+            if added.contains(r) { continue }
+            seal_to(mut sealed, key_at(g.tree, r)?, "UpdatePathNode", provisional, secrets[i])?
+        }
+        put(mut nodes, sealed.view_of())
+    }
+
+    // The commit message.
+    let refs = std.bytes.Bytes.new()
+    for p in s.proposals {
+        refs.push_byte(2)
+        put(mut refs, p.hash)
+    }
+    let content = std.bytes.Bytes.new()
+    put(mut content, g.gid)
+    content.push_u64_be(old.epoch)
+    content.push_byte(1)
+    content.push_u32_be((g.me / 2).to_u32())
+    content.push_byte(0)
+    content.push_byte(3)
+    put(mut content, refs.view_of())
+    content.push_byte(1)
+    content.push_bytes(leaf_raw)
+    put(mut content, nodes.view_of())
+    let tbs: Vec<u8> = tbs_of(content.view_of(), old.context())
+    let sig = std.bytes.Bytes.new()
+    put(mut sig, sign(s.signer.secret, "FramedContentTBS", tbs))
+    content.push_bytes(sig.view_of())
+    g.confirm(content.view_of())
+    let joiner: Vec<u8> = g.joiner(commit_secret, g.context())?
+    let (welcome_secret, tag) = g.enter(joiner)?
+    put(mut sig, tag)
+    let message = std.bytes.Bytes.new()
+    message.push_u32_be(0x0001_0001)
+    message.push_bytes(content.view_of())
+    put(mut message, tag)
+    put(mut message, std.crypto.hmac_sha256(old.membership, joined(tbs, sig.view_of())))
+    let bytes: Vec<u8> = message.into_vec()
+
+    let welcome: Vec<u8> = if added.len() == 0 {
+        []
+    } else {
+        s.make_welcome(g, changes, added, path, secrets, joiner, welcome_secret, tag)?
+    }
+    (Commit { commit: bytes.clone(), welcome }, Staged { message: bytes, group: g })
+}
+
+priv fn key_at(t: Vec<Node>, x: u64) -> Vec<u8> fails { Bad } {
+    match t[x] {
+        .Leaf(leaf) => leaf.key.clone()
+        .Parent { key, .. } => key.clone()
+        .Blank => fail Bad { why: "blank node" }
+    }
+}
+
+priv fn Session.make_welcome(
+    s: Session, g: Group, changes: Vec<Change>, added: Vec<u64>, path: Vec<u64>, secrets: Vec<Vec<u8>>,
+    joiner: [u8], welcome_secret: [u8], tag: [u8],
+) -> Vec<u8> needs { std.sys.Random } fails { Bad } {
+    let info = std.bytes.Bytes.new()
+    info.push_bytes(g.context())
+    let tree = std.bytes.Bytes.new()
+    put_tree(mut tree, g.tree)
+    let ext = std.bytes.Bytes.new()
+    ext.push_u16_be(2)
+    put(mut ext, tree.view_of())
+    put(mut info, ext.view_of())
+    put(mut info, tag)
+    info.push_u32_be((g.me / 2).to_u32())
+    let sig: Vec<u8> = sign(s.signer.secret, "GroupInfoTBS", info.view_of())
+    put(mut info, sig)
+    let sealed: Vec<u8> = aead_seal(expand(welcome_secret, "key", [], 16)?, expand(welcome_secret, "nonce", [], 12)?, info.view_of())?
+
+    let each = std.bytes.Bytes.new()
+    let n: u64 = 0
+    for c in changes {
+        if c is .Add(package) {
+            let secret = std.bytes.Bytes.new()
+            put(mut secret, joiner)
+            // The path secret where the new member's branch meets ours.
+            let meet: u64 = path.find_index { p => covers(p, added[n]) } ?? 0
+            secret.push_byte(1)
+            put(mut secret, secrets[meet])
+            secret.push_byte(0)
+            put(mut each, ref_hash("KeyPackage Reference", package.raw))
+            seal_to(mut each, package.init, "Welcome", sealed, secret.view_of())?
+            n += 1
+        }
+    }
+    let w = std.bytes.Bytes.new()
+    w.push_u16_be(2)
+    put(mut w, each.view_of())
+    put(mut w, sealed)
+    w.into_vec()
+}
+
+/// Takes the commit the gateway chose: ours, or another member's.
+pub fn Session.on_commit(mut s: Session, d: [u8]) fails { Bad } {
+    let .Some(old) = s.group.clone() else { fail Bad { why: "no group" } }
+    expect(s.status != .Pending, "a commit for a group we have not joined")?
+    let next: Group = if s.staged is .Some(mine) && std.bytes.eq(mine.message, d) {
+        mine.group.clone()
+    } else {
+        s.read_commit(old, d)?
+    }
+    s.enter(move next)
+}
+
+priv fn Session.enter(mut s: Session, move g: Group) {
+    s.group = .Some(move g)
+    s.status = .Active
+    s.ready = true
+    s.proposals = []
+    s.staged = .None
+}
+
+priv fn Session.read_commit(s: Session, old: Group, d: [u8]) -> Group fails { Bad } {
+    let at: u64 = 0
+    let f: Framed = read_framed(d, mut at, old.gid)?
+    expect(f.kind == 3 && f.epoch == old.epoch, "not a commit for this epoch")?
+    let from: u64 = f.sender * 2
+    expect(f.sender_type == 1 && from != old.me && from < old.tree.len(), "bad committer")?
+    let .Leaf(author) = old.tree[from] else { fail Bad { why: "the committer is not a member" } }
+    let tbs: Vec<u8> = tbs_of(d[f.start..f.signed], old.context())
+    let mac: [u8; 32] = std.crypto.hmac_sha256(old.membership, joined(tbs, d[f.signed..f.auth_end]))
+    expect(std.crypto.ct_eq(mac, vec_of(d, mut at)?) && at == d.len(), "bad membership tag")?
+    let j: u64 = f.signed
+    let sig: [u8] = vec_of(d, mut j)?
+    verify(author.sig_key, "FramedContentTBS", tbs, sig)?
+    let tag: [u8] = vec_of(d, mut j)?
+
+    let b: u64 = f.body
+    let list: [u8] = vec_of(d, mut b)?
+    let changes: Vec<Change> = []
+    let i: u64 = 0
+    while i < list.len() {
+        if num(list, mut i, 1)? == 1 {
+            changes.push(read_change(list, mut i)?)
+        } else {
+            let want: Vec<u8> = vec_of(list, mut i)?.to_vec()
+            let k: u64 = s.proposals.find_index { p => p.hash == want } ?? NONE_LEAF
+            expect(k != NONE_LEAF, "a commit to an unknown proposal")?
+            changes.push(s.proposals[k].change.clone())
+        }
+    }
+    let g: Group = old.clone()
+    let added: Vec<u64> = g.apply(changes)?
+    let commit_secret: Vec<u8> = Vec.filled(32, 0)
+    if num(d, mut b, 1)? == 1 {
+        commit_secret = g.follow(from, added, d, mut b)?
+    } else {
+        for c in changes { expect(c is .Add { .. }, "a commit without a path must only add")? }
+        expect(changes.len() > 0, "an empty commit")?
+        g.epoch += 1
+    }
+    g.confirm(d[f.start..f.sig_end])
+    let (_, ours) = g.enter(g.joiner(commit_secret, g.context())?)?
+    expect(std.crypto.ct_eq(ours, tag), "bad confirmation tag")?
+    g
+}
+
+/// Applies another member's UpdatePath, moves to the next epoch and returns the commit secret.
+priv fn Group.follow(mut g: Group, from: u64, added: Vec<u64>, d: [u8], mut b: u64) -> Vec<u8> fails { Bad } {
+    expect(from < g.tree.len() && g.tree[from] is .Leaf { .. }, "the committer removed itself")?
+    let leaf: Leaf = read_leaf(d, mut b)?
+    verify_leaf(leaf, g.gid, from / 2)?
+    let path: Vec<u64> = filtered(g.tree, from)
+    let nodes: [u8] = vec_of(d, mut b)?
+    let keys: Vec<Vec<u8>> = []
+    let boxes: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < nodes.len() {
+        keys.push(vec_of(nodes, mut i)?.to_vec())
+        boxes.push(vec_of(nodes, mut i)?.to_vec())
+    }
+    expect(keys.len() == path.len(), "the path has the wrong length")?
+    let meet: u64 = path.find_index { p => covers(p, g.me) } ?? NONE_LEAF
+    expect(meet != NONE_LEAF, "the path does not reach us")?
+
+    // The box we can open: the one sealed to a node whose private key we hold.
+    let which: u64 = NONE_LEAF
+    let secret: [u8; 32] = [0; 32]
+    let n: u64 = 0
+    for r in resolution(g.tree, away(path[meet], from)) {
+        if added.contains(r) { continue }
+        for k in g.known {
+            if k.node == r && which == NONE_LEAF {
+                which = n
+                secret = k.secret
+            }
+        }
+        n += 1
+    }
+    expect(which != NONE_LEAF, "no path secret for us")?
+
+    let ph: Vec<u8> = set_path(mut g.tree, from, path, keys)
+    expect(leaf.source == 3 && leaf.parent_hash == ph, "bad parent hash")?
+    g.tree[from] = Node.Leaf(move leaf)
+    g.forget_blank()
+    g.epoch += 1
+    let context: Vec<u8> = g.context()
+    let j: u64 = 0
+    for _ in 0..which {
+        let _ = vec_of(boxes[meet], mut j)?
+        let _ = vec_of(boxes[meet], mut j)?
+    }
+    let enc: [u8] = vec_of(boxes[meet], mut j)?
+    let sealed: [u8] = vec_of(boxes[meet], mut j)?
+    let opened: Vec<u8> = open_with(secret, "UpdatePathNode", context, enc, sealed)?
+    g.climb(path, meet, opened)?
+}
+
+/// Joins the group a commit added us to.
+pub fn Session.on_welcome(mut s: Session, d: [u8]) fails { Bad } {
+    expect(s.status != .Active, "already in a group")?
+    expect(s.external.len() > 0, "no external sender yet")?
+    expect(s.package.len() > 0, "no key package was sent")?
+    let at: u64 = 0
+    expect(num(d, mut at, 2)? == 2, "another ciphersuite")?
+    let list: [u8] = vec_of(d, mut at)?
+    let sealed: [u8] = vec_of(d, mut at)?
+    expect(at == d.len(), "bytes after the welcome")?
+    let mine: Vec<u8> = ref_hash("KeyPackage Reference", s.package)
+    let i: u64 = 0
+    while i < list.len() {
+        let who: [u8] = vec_of(list, mut i)?
+        let enc: [u8] = vec_of(list, mut i)?
+        let secret: [u8] = vec_of(list, mut i)?
+        if std.bytes.eq(who, mine) {
+            let opened: Vec<u8> = open_with(s.init.secret, "Welcome", sealed, enc, secret)?
+            let g: Group = s.join(opened, sealed)?
+            s.enter(move g)
+            return
+        }
+    }
+    fail Bad { why: "the welcome is not for us" }
+}
+
+priv fn Session.join(s: Session, secrets: [u8], sealed: [u8]) -> Group fails { Bad } {
+    let at: u64 = 0
+    let joiner: [u8] = vec_of(secrets, mut at)?
+    let path_secret: Vec<u8> = if num(secrets, mut at, 1)? == 1 { vec_of(secrets, mut at)?.to_vec() } else { [] }
+    expect(vec_of(secrets, mut at)?.len() == 0, "pre-shared keys are not supported")?
+    let zero: [u8; 32] = [0; 32]
+    let welcome: Vec<u8> = derive(std.crypto.hkdf_sha256_extract(joiner, zero), "welcome")?
+    let info: Vec<u8> = aead_open(expand(welcome, "key", [], 16)?, expand(welcome, "nonce", [], 12)?, sealed)?
+
+    let i: u64 = 0
+    expect(num(info, mut i, 4)? == 0x0001_0002, "another version or ciphersuite")?
+    expect(std.bytes.eq(vec_of(info, mut i)?, s.gid), "a welcome to another group")?
+    let epoch: u64 = num(info, mut i, 8)?
+    let want_tree: [u8] = vec_of(info, mut i)?
+    let confirmed: [u8] = vec_of(info, mut i)?
+    let extensions: [u8] = vec_of(info, mut i)?
+    expect(std.bytes.eq(extensions, s.extensions()), "unexpected external sender")?
+    let more: [u8] = vec_of(info, mut i)?
+    let tag: [u8] = vec_of(info, mut i)?
+    let signer: u64 = num(info, mut i, 4)? * 2
+    let signed: u64 = i
+    let sig: [u8] = vec_of(info, mut i)?
+
+    let tree: Vec<Node> = []
+    let j: u64 = 0
+    while j < more.len() {
+        let kind: u64 = num(more, mut j, 2)?
+        let data: [u8] = vec_of(more, mut j)?
+        if kind == 2 { tree = read_tree(data)? }
+    }
+    expect(signer < tree.len(), "no such signer")?
+    let .Leaf(author) = tree[signer] else { fail Bad { why: "no such signer" } }
+    verify(author.sig_key, "GroupInfoTBS", info.view_of()[0..signed], sig)?
+    expect(std.bytes.eq(tree_hash(tree, root(tree), []), want_tree), "the tree does not match its hash")?
+    verify_parents(tree)?
+    let me: u64 = NONE_LEAF
+    for x in 0..tree.len() {
+        if tree[x] is .Leaf(leaf) {
+            verify_leaf(leaf, s.gid, x / 2)?
+            if leaf.key == s.leaf.public && leaf.sig_key == s.signer.public { me = x }
+        }
+    }
+    expect(me != NONE_LEAF, "we are not in the tree")?
+
+    let g = Group {
+        gid: s.gid.clone(),
+        epoch,
+        me,
+        known: [Known { node: me, secret: s.leaf.secret }],
+        extensions: extensions.to_vec(),
+        confirmed: confirmed.to_vec(),
+        interim: [],
+        init: [],
+        membership: [],
+        exporter: [],
+        tree: move tree,
+    }
+    if path_secret.len() > 0 {
+        let path: Vec<u64> = filtered(g.tree, signer)
+        let meet: u64 = path.find_index { p => covers(p, me) } ?? NONE_LEAF
+        expect(meet != NONE_LEAF, "the path does not reach us")?
+        let _ = g.climb(path, meet, path_secret)?
+    }
+    let (_, ours) = g.enter(joiner)?
+    expect(std.crypto.ct_eq(ours, tag), "bad confirmation tag")?
+    g
+}

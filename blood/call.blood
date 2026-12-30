@@ -1,0 +1,285 @@
+/// The task behind each player: keeps its call connected and feeds it a packet at a time.
+namespace ddj
+
+/// Packets a download may be ahead of the music: a minute.
+priv const AHEAD: u64 = 3000
+
+/// What the call's loop keeps to itself.
+priv struct Deck {
+    /// Packets taken from the shared stream, next one last.
+    packets: Vec<Vec<u8>> = []
+    epoch: u64 = 0
+    /// When the next packet is due.
+    due: u64 = 0
+    moves: u64 = 0
+    /// The last packet sent, and whether the next one starts a song: for the log.
+    sent: u64 = 0
+    fresh: bool = false
+    /// Until when to wait for our end-to-end key before playing anyway.
+    patience: u64 = 0
+}
+
+priv enum Left { Stopped, Moved, Lost { why: str }, Ended }
+
+/// Runs a server's player until it stops, then leaves the call.
+pub fn run_player(st: Shared<Mutex<State>>, guild: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, Log }
+{
+    let deck = Deck {}
+    let live: bool = false
+    let tries: u64 = 0
+    while tries < 5 {
+        if tries > 0 { std.sys.Clock.sleep(std.time.millis((250 << tries).to_i64())) }
+        tries += 1
+        let (site, moves): (CallInfo, u64) = Shared.with_mutex(st) { mut s => {
+            let x: Server = s.server(guild)
+            let voice: u64 = if s.players.get_view(guild) is .Some(p) { p.voice } else { 0 }
+            (CallInfo { guild, channel: voice, me: s.me, session: x.session, token: x.token, endpoint: x.endpoint }, x.moves)
+        } }
+        deck.moves = moves
+        // Discord names a new voice server a little after it takes the old one away.
+        if site.endpoint == "" { continue }
+        let left: Left = match move (try Call.open(site)) {
+            .Err(e) => {
+                warn("voice: $e")
+                Left.Lost { why: "$e" }
+            }
+            .Ok(c) => {
+                if !live {
+                    live = true
+                    let now: u64 = std.sys.Clock.now()
+                    Shared.with_mutex(st) { mut s => {
+                        let humans: u64 = s.server(guild).humans_in(site.channel)
+                        let _ = s.players.modify(guild) { mut p => {
+                            p.phase = .Live
+                            if humans == 0 { p.leave_at = .Some(now + EMPTY_AFTER_JOIN) }
+                        } }
+                    } }
+                }
+                info("voice: connected in $guild")
+                let began: u64 = std.sys.Clock.now()
+                deck.patience = began + 3000 * MS
+                let left: Left = hold(st, guild, mut c, mut deck)
+                c.close(left is .Stopped)
+                // A call that held for a while earns a fresh set of tries.
+                if std.sys.Clock.now() - began > 30_000 * MS { tries = 0 }
+                left
+            }
+        }
+        match left {
+            .Stopped => break
+            .Moved => { tries = 0 }
+            .Lost { .. } => ()
+            .Ended => { if !still_wanted(st, guild, deck.moves) { break } }
+        }
+    }
+    // Leave before deregistering, so a new /play cannot join a call this is still tearing down.
+    Shared.with_mutex(st) { mut s => {
+        let _ = s.players.modify(guild) { mut p => p.phase = .Leaving }
+        s.move_to(guild, 0)
+    } }
+    let by: u64 = std.sys.Clock.now() + 2000 * MS
+    while std.sys.Clock.now() < by {
+        if !Shared.with_mutex(st, { mut s => s.server(guild).voice.contains(s.me) }) { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    Shared.with_mutex(st) { mut s => { let _ = s.players.remove(guild) } }
+    info("player for $guild stopped")
+}
+
+/// Plays into an open call, and resumes it when only its connection is lost.
+priv fn hold(st: Shared<Mutex<State>>, guild: u64, mut c: Call, mut deck: Deck) -> Left
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, Log }
+{
+    let tries: u64 = 0
+    let resuming: bool = false
+    while true {
+        let began: u64 = std.sys.Clock.now()
+        try {
+            if resuming {
+                c.resume()?
+                info("voice: resumed in $guild")
+                resuming = false
+            }
+            return spin(st, guild, mut c, mut deck)?
+        } catch {
+            CallError.Ended { code } => {
+                info("voice: call ended with $code")
+                return .Ended
+            }
+            CallError.Lost { why } => {
+                warn("voice: $why")
+                resuming = true
+                if std.sys.Clock.now() - began > 30_000 * MS { tries = 0 }
+                tries += 1
+                if tries > 3 { return .Lost { why } }
+                std.sys.Clock.sleep(std.time.millis((200 * tries).to_i64()))
+            }
+        }
+    }
+    .Stopped
+}
+
+/// After Discord ended the call: true when it was only a move, which comes with a new voice server.
+priv fn still_wanted(st: Shared<Mutex<State>>, guild: u64, moves: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0..100u64 {
+        let (moved, stopped): (bool, bool) = Shared.with_mutex(st) { mut s => {
+            let stopped: bool = false
+            if s.players.get_view(guild) is .Some(p) { stopped = p.inbox.any { c => c is .Stop } }
+            (s.server(guild).moves != moves, stopped)
+        } }
+        if stopped { return false }
+        if moved { return true }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}
+
+/// Plays into an open call, a step every 20 ms, until the player stops or the call goes away.
+priv fn spin(st: Shared<Mutex<State>>, guild: u64, mut c: Call, mut deck: Deck) -> Left
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Log } fails { CallError }
+{
+    deck.due = std.sys.Clock.now()
+    while true {
+        let now: u64 = std.sys.Clock.now()
+        // After a stall, go on from now instead of rushing the missed packets out.
+        if now > deck.due + 200 * MS { deck.due = now }
+        let next: Left = Shared.with_mutex(st) { mut s => step(mut s, guild, now, mut deck) }
+        match next {
+            .Lost { .. } => ()
+            _ => return next
+        }
+        let wait: bool = !c.heard() && now < deck.patience
+        let length: u64 = 960
+        if !wait && deck.packets.len() > 0 {
+            let packet: Vec<u8> = deck.packets.pop() ?? { continue }
+            length = opus_samples(packet)
+            if length < 120 || length > 5760 { length = 960 }
+            c.send(packet, length)?
+            if deck.fresh { debug("voice: song starts ${if deck.sent > 0 { (now - deck.sent) / MS } else { 0 }} ms after the last packet") }
+            deck.fresh = false
+            deck.sent = now
+        } else if !wait {
+            c.hush()?
+        }
+        deck.due += length * 1_000_000 / 48
+        c.wait(deck.due)?
+    }
+    .Stopped
+}
+
+/// The part of a step that needs the lock. `Left.Lost` means: carry on.
+priv fn step(mut s: State, guild: u64, now: u64, mut deck: Deck) -> Left {
+    if s.servers.get_view(guild) is .Some(x) && x.ready() && x.moves != deck.moves { return .Moved }
+    let asks = Asks {}
+    let stop: bool = true
+    let channel: u64 = 0
+    let _ = s.players.modify(guild) { mut p => {
+        channel = p.text
+        stop = p.step(now, mut asks)
+        if stop { return }
+        if p.epoch != deck.epoch {
+            deck.epoch = p.epoch
+            deck.packets = []
+            deck.fresh = true
+        }
+        // Refill in one go, not a packet at a time.
+        if p.playing && deck.packets.len() == 0 {
+            if p.stream.packets.len() > 0 {
+                deck.packets = std.mem.replace(mut p.stream.packets, [])
+                deck.packets.reverse()
+            } else if p.stream.done {
+                p.ended(mut asks)
+            }
+        }
+    } }
+    for text in asks.says { s.says.push((channel, text.clone())) }
+    for job in asks.jobs { s.jobs.push(job.clone()) }
+    if stop { .Stopped } else { .Lost { why: "" } }
+}
+
+/// Downloads a song's Opus packets for the player, as long as it still wants them.
+pub fn stream(st: Shared<Mutex<State>>, guild: u64, epoch: u64, t: Track, given: Option<Audio>) needs { http.Client, std.sys.Clock, Log } {
+    let ok: bool = download(st, guild, epoch, t, given)
+    Shared.with_mutex(st) { mut s => {
+        let _ = s.players.modify(guild) { mut p => if p.epoch == epoch {
+            p.stream.done = true
+            p.stream.failed = !ok
+        } }
+    } }
+}
+
+/// False when the song could not be fetched to its end.
+priv fn download(st: Shared<Mutex<State>>, guild: u64, epoch: u64, t: Track, given: Option<Audio>) -> bool needs { http.Client, std.sys.Clock, Log } {
+    let first: Option<Audio> = if given is .Some(a) { .Some(a.clone()) } else { audio(t.id) }
+    let .Some(a) = first else { return false }
+    let webm = Webm {}
+    let at: u64 = 0
+    let failures: u64 = 0
+    while at < a.bytes {
+        // Whole files come at the speed of the music, pieces at once. A short first piece starts the song sooner.
+        let size: u64 = if at == 0 { 131_072 } else { 1_048_576 }
+        let end: u64 = if at + size < a.bytes { at + size } else { a.bytes }
+        let chunk: Vec<u8> = piece(a.url, at, end)
+        if chunk.len() == 0 {
+            failures += 1
+            if failures > 3 {
+                warn("youtube ${t.id}: the download failed at $at of ${a.bytes} bytes")
+                return false
+            }
+            std.sys.Clock.sleep(std.time.millis((500 * failures).to_i64()))
+            // The address may have expired: ask for a new one to the same file.
+            if audio(t.id) is .Some(b) && b.bytes == a.bytes { a = b }
+            continue
+        }
+        failures = 0
+        at += chunk.len()
+        let packets: Vec<Vec<u8>> = []
+        try { webm.feed(chunk, mut packets)? } catch { NotWebm { why } => {
+            warn("youtube ${t.id}: $why")
+            return false
+        } }
+        let wanted: bool = Shared.with_mutex(st) { mut s => {
+            let wanted: bool = false
+            let _ = s.players.modify(guild) { mut p => if p.epoch == epoch {
+                wanted = true
+                p.stream.packets.append_move(std.mem.replace(mut packets, []))
+            } }
+            wanted
+        } }
+        if !wanted { return true }
+        // Wait while the player has plenty.
+        while true {
+            let left: Option<u64> = Shared.with_mutex(st) { mut s => {
+                let left: Option<u64> = .None
+                if s.players.get_view(guild) is .Some(p) && p.epoch == epoch { left = .Some(p.stream.packets.len()) }
+                left
+            } }
+            let .Some(n) = left else { return true }
+            if n < AHEAD { break }
+            std.sys.Clock.sleep(std.time.millis(200))
+        }
+    }
+    true
+}
+
+/// Bytes `from..to` of a file, or none.
+priv fn piece(url: str, from: u64, to: u64) -> Vec<u8> needs { http.Client, Log } {
+    let at: str = url.clone()
+    for _ in 0..5u64 {
+        let r: http.ClientResponse = try {
+            send(.Get, at, [("Range", "bytes=$from-${to - 1}"), ("User-Agent", SAFARI)], "", 60_000)?
+        } catch { NoAnswer { why } => {
+            warn("youtube audio: $why")
+            return []
+        } }
+        if r.status == 206 && r.body.len() == to - from { return r.body }
+        let moved: str = r.header("location") ?? ""
+        if r.status < 300 || r.status >= 400 || !moved.starts_with("https://") {
+            warn("youtube audio: status ${r.status}")
+            return []
+        }
+        at = moved
+    }
+    []
+}

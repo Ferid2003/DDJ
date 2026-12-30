@@ -1,0 +1,56 @@
+/// What the bot's tasks share, behind one lock, and the work they hand each other through it.
+namespace ddj
+
+pub struct State {
+    me: u64 = 0
+    servers: Map<u64, Server> = Map.new()
+    players: Map<u64, Player> = Map.new()
+    /// Work waiting for a task, and work whose task is starting.
+    jobs: Vec<Job> = []
+    taken: Vec<Job> = []
+    /// Messages to post, in order: channel and text.
+    says: Vec<(u64, str)> = []
+    /// Gateway messages to send.
+    out: Vec<str> = []
+    /// Set to stop everything: the exit code.
+    quit: Option<u8> = Option.None
+    /// The gateway has said goodbye.
+    closed: bool = false
+}
+
+/// A Discord server, as far as voice goes.
+pub struct Server {
+    /// Who is in which voice channel.
+    voice: Map<u64, u64> = Map.new()
+    bots: Vec<u64> = []
+    /// Our voice session, from the last voice state and voice server updates.
+    session: str = ""
+    token: str = ""
+    endpoint: str = ""
+    /// Bumped by every voice server update: the call has moved to that server.
+    moves: u64 = 0
+}
+
+pub enum Job {
+    /// An interaction to answer, as Discord sent it.
+    Command { data: str }
+    /// Runs a server's player and its voice connection until it leaves.
+    Play { guild: u64 }
+    /// Finds what comes next while the current song plays.
+    Ahead { guild: u64, id: u64, next: Next }
+    /// Finds an autoplay song now.
+    Related { guild: u64, epoch: u64, mode: Autoplay, played: Vec<Track> }
+    /// Downloads a song's audio.
+    Stream { guild: u64, epoch: u64, track: Track, audio: Option<Audio> }
+}
+
+/// Non-bot users in `channel`; a member we know nothing about counts as human.
+pub fn Server.humans_in(s: Server, channel: u64) -> u64 {
+    let n: u64 = 0
+    s.voice.for_each { user, at => if at == channel && !s.bots.contains(user) { n += 1 } }
+    n
+}
+
+pub fn State.server(s: State, guild: u64) -> Server {
+    if s.servers.get_view(guild) is .Some(x) { x.to_owned() } else { Server {} }
+}

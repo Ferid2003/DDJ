@@ -1,0 +1,115 @@
+/// DDJ, a small Discord music bot.
+namespace ddj.main
+
+priv fn work(st: Shared<Mutex<ddj.State>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, http.Client, std.tasks.Tasks, ddj.Token, ddj.Memory, ddj.Log }
+{
+    let job: Option<ddj.Job> = Shared.with_mutex(st) { mut s => (try s.taken.pop()).ok() }
+    let .Some(j) = job else { return }
+    match j {
+        .Command(data) => ddj.command(st, data)
+        .Play(guild) => ddj.run_player(st, guild)
+        .Stream { guild, epoch, track, audio } => ddj.stream(st, guild, epoch, track, audio)
+        .Related { guild, epoch, mode, played } => {
+            let track: Option<ddj.Track> = ddj.related(mode, played)
+            Shared.with_mutex(st) { mut s => s.tell(guild, .Related { epoch, track: track.clone() }) }
+        }
+        .Ahead { guild, id, next } => {
+            let track: Option<ddj.Track> = match next {
+                .Play(t) => .Some(t.clone())
+                .Related { mode, played } => ddj.related(mode, played)
+                .Idle => .None
+            }
+            let .Some(t) = track else { return }
+            let .Some(a) = ddj.audio(t.id) else { return }
+            Shared.with_mutex(st) { mut s => {
+                let _ = s.players.modify(guild) { mut p => if p.ahead is .Some(x) && x.id == id {
+                    p.ahead = .Some(ddj.Ahead { id, next: next.clone(), found: .Some((t.clone(), a.clone())) })
+                } }
+            } }
+        }
+    }
+}
+
+/// Posts the players' messages, one after the other.
+priv fn announce(st: Shared<Mutex<ddj.State>>) needs { http.Client, std.sys.Clock, ddj.Token, ddj.Log } {
+    while true {
+        let batch: Vec<(u64, str)> = Shared.with_mutex(st) { mut s => std.mem.replace(mut s.says, []) }
+        for m in batch { let _ = ddj.rest(.Post, "/channels/${m.0}/messages", ddj.message(m.1)) }
+        if batch.len() == 0 {
+            if Shared.with_mutex(st, { mut s => s.quit is .Some(_) }) { return }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+    }
+}
+
+priv fn hang_up(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { let _ = try w.close() }
+
+/// Starts a task for every job, until a signal or a fatal error. Returns the exit code.
+pub fn run(st: Shared<Mutex<ddj.State>>, serve: bool) -> u8
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Signals, std.sys.Process, http.HostLookup, tls.Tls, http.Client, std.tasks.Tasks, ddj.Token, ddj.Memory, ddj.Log }
+    fails { std.sys.IoError }
+{
+    let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term])?
+    defer hang_up(move signals)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        let gateway: std.tasks.Task<(), std.tasks.NoError> = fork { ddj.gateway(st, serve) }
+        tasks.push_linear(move gateway)
+        let speaker: std.tasks.Task<(), std.tasks.NoError> = fork { announce(st) }
+        tasks.push_linear(move speaker)
+        while true {
+            if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) {
+                Shared.with_mutex(st) { mut s => if s.quit is .None { s.quit = .Some(0) } }
+            }
+            // Downloads and calls may be mid-wait: the process ends without them once the gateway has said goodbye.
+            let over: Option<u8> = Shared.with_mutex(st) { mut s => if s.closed { s.quit } else { Option<u8>.None } }
+            if over is .Some(code) { std.sys.Process.exit(code) }
+            let more: bool = Shared.with_mutex(st) { mut s => {
+                if s.jobs.len() == 0 { return false }
+                let j: ddj.Job = s.jobs[0].clone()
+                let _ = try s.jobs.remove(0)
+                s.taken.push(j)
+                true
+            } }
+            if more {
+                let t: std.tasks.Task<(), std.tasks.NoError> = fork { work(st) }
+                tasks.push_linear(move t)
+                continue
+            }
+            let i: u64 = 0
+            while i < tasks.len() {
+                if tasks[i].is_finished() {
+                    match (try tasks.swap_remove(i)) { .Ok(done) => done.join_ok(), .Err(_) => break }
+                } else {
+                    i += 1
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        for t in move tasks { t.join_ok() }
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    let st: Shared<Mutex<ddj.State>> = Shared.new_mutex(ddj.State {})
+    let code: u8 = provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } {
+        let level: u8 = ddj.log_level(std.sys.Env.var("RUST_LOG") ?? "info")
+        let given: str = std.sys.Env.var("DISCORD_TOKEN") ?? ""
+        // Pure Blood TLS, which Blood itself calls unaudited. `tls.awslc` is the drop-in alternative.
+        provide { tls.Unaudited, http.ClientFetch(http.ClientFetchConfig.default()), ddj.Log.Stdout(level), ddj.Memory.Live, ddj.Token.Is(given) } {
+            if given == "" {
+                ddj.error("DISCORD_TOKEN not set")
+                1
+            } else {
+                try { run(st, true)? } catch { e => {
+                    ddj.error("$e")
+                    1
+                } }
+            }
+        }
+    }
+    Shared.release_mutex(move st)
+    code
+}

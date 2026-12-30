@@ -1,0 +1,97 @@
+namespace ddj
+
+priv fn by(id: str, title: str, channel: str) -> Track { track(id, title, channel, .None) }
+priv fn up(title: str, channel: str, secs: u64) -> Track { track("x", title, channel, .Some(secs)) }
+
+test "another upload of a played song is not new" {
+    // Pairs autoplay served back to back before this check existed.
+    let same: Vec<(str, str)> = [
+        ("Modern Talking - Cheri Cheri Lady (Official Video)", "Modern Talking - Cheri Cheri Lady (Goldene Europa 1985)"),
+        ("Billie Eilish - bury a friend", "bury a friend"),
+        ("Queen – Bohemian Rhapsody (Official Video Remastered)", "Queen - Bohemian Rhapsody 1981 Live Video Full HD"),
+        ("Scorpions - Wind Of Change (Official Music Video)", "Wind of Change (LYRICS) by Scorpions ♪"),
+        ("Scorpions - Holiday", "Holiday (lyrics) by Scorpions ♪"),
+        ("Pink Floyd - High Hopes (PULSE Restored & Re-Edited)", "David Gilmour - High Hopes (Live At Pompeii)"),
+        ("Queen - We Will Rock You (Live Aid 1985)", "WE WILL ROCK YOU - QUEEN ROCK MONTREAL 1981"),
+    ]
+    for p in same { assert !is_new(by("b", p.1, ""), [by("a", p.0, "")]) }
+    assert !is_new(by("a", "anything", ""), [by("a", "Modern Talking - Brother Louie", "")])
+}
+
+test "a different song by the same artist is new" {
+    let played: Vec<Track> = [by("a", "Billie Eilish - bad guy", ""), by("b", "Scorpions - Wind Of Change", "")]
+    for next in ["Billie Eilish - bury a friend", "Billie Eilish, Khalid - lovely", "Scorpions - Still Loving You", "Holiday"] {
+        assert is_new(by("c", next, ""), played)
+    }
+}
+
+test "artist mode keeps songs whose main artist is the last one's" {
+    let last: str = main_artist(by("a", "Billie Eilish - bad guy", "Billie Eilish").artist)
+    assert last == "billieeilish"
+    let same: Vec<Track> = [
+        by("b", "Billie Eilish, Khalid - lovely", "Billie Eilish"),
+        by("c", "bury a friend", "Billie Eilish - Topic"),
+        by("d", "ocean eyes", "BillieEilishVEVO"),
+        by("e", "Billie Eilish - ocean eyes (Live)", "Some Fan"),
+    ]
+    let other: Vec<Track> = [
+        by("f", "Khalid, Billie Eilish - lovely", "Khalid"),
+        by("g", "Lady Gaga, Bruno Mars - Die With A Smile", "Lady Gaga"),
+        by("h", "Billie Jean", "Michael Jackson"),
+    ]
+    for t in same { assert main_artist(t.artist) == last }
+    for t in other { assert main_artist(t.artist) != last }
+    assert main_artist(by("i", "Starboy", "The Weeknd").artist) == main_artist("Weeknd ft. Daft Punk")
+    assert main_artist(by("j", "I Want To Break Free", "Queen Official").artist) == "queen"
+    assert main_artist("AC/DC") == "acdc" && main_artist("BEYONCÉ") == "beyoncé"
+}
+
+test "random mode skips an artist heard in the last ten songs" {
+    let played: Vec<Track> = []
+    for i in 0..RECENT + 1 { played.push(by("$i", "Artist $i - Song $i", "")) }
+    assert !new_artist(by("x", "Artist 10 - Another", ""), played)
+    assert !new_artist(by("x", "Artist 1, Someone - Another", ""), played)
+    // Artist 0 is eleven songs back.
+    assert new_artist(by("x", "Artist 0 - Another", ""), played)
+    assert new_artist(by("x", "Somebody New - Another", ""), played)
+}
+
+test "the record is an upload by its artist, named after it and as long" {
+    let d = Deezer { artist: "Michael Jackson", title: "Thriller", genre: "Pop", secs: 358 }
+    assert is_record(up("Thriller", "Michael Jackson - Topic", 358), d)
+    assert is_record(up("Michael Jackson - Thriller (Lyrics)", "LyricLandia", 360), d)
+    // The music video, a cover and another song of the same length.
+    assert !is_record(up("Michael Jackson - Thriller (Official 4K Video)", "Michael Jackson", 822), d)
+    assert !is_record(up("Sing King - Thriller (Karaoke Version)", "Sing King", 358), d)
+    assert !is_record(up("Michael Jackson - Beat It", "Michael Jackson", 358), d)
+    assert of_song(up("Michael Jackson - Thriller (Official 4K Video)", "Michael Jackson", 822), d)
+}
+
+test "links lead to a video, a playlist or nowhere" {
+    let id: str = "dQw4w9WgXcQ"
+    for link in [
+        "https://www.youtube.com/watch?v=$id", "https://www.youtube.com/watch?v=$id&list=RD$id&t=4", "http://youtube.com/watch?app=x&v=$id",
+        "https://youtu.be/$id?si=abc", "https://m.youtube.com/watch?v=$id", "https://music.youtube.com/watch?v=$id",
+        "https://www.youtube.com/shorts/$id", "https://www.youtube.com/live/$id?x=1", "https://www.youtube.com/embed/$id",
+    ] { assert read_link(link) == Link.Video(id.clone()) }
+    assert read_link("https://www.youtube.com/playlist?list=PLabc_-1") == Link.Playlist("PLabc_-1")
+    for link in ["https://example.com/watch?v=$id", "https://youtube.com.evil.org/watch?v=$id", "https://www.youtube.com/watch?v=short", "https://"] {
+        assert read_link(link) == Link.Other
+    }
+}
+
+test "answers give videos in order, the next page and the best original Opus stream" {
+    let page: std.json.Value = std.json.Value.parse(r#"{"a":[{"videoRenderer":{"videoId":"v1","title":{"runs":[{"text":"A - B"}]},"longBylineText":{"runs":[{"text":"Ch"}]},"lengthText":{"simpleText":"1:02:03"}}},
+        {"playlistPanelVideoRenderer":{"videoId":"v2","title":{"simpleText":"C"},"longBylineText":{"runs":[{"text":"D - Topic"}]}}}],
+        "z":{"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"T"}}}}}"#)?
+    let out: Vec<Track> = []
+    videos(page, mut out)
+    assert out == [track("v1", "A - B", "Ch", .Some(3723)), track("v2", "C", "D - Topic", .None)]
+    assert out[1].artist == "D" && more(page) == "T"
+    let formats: std.json.Value = std.json.Value.parse(r#"{"streamingData":{"adaptiveFormats":[
+        {"mimeType":"audio/mp4; codecs=\"mp4a\"","bitrate":900,"contentLength":"9","url":"m"},
+        {"mimeType":"audio/webm; codecs=\"opus\"","bitrate":50,"contentLength":"5","url":"low"},
+        {"mimeType":"audio/webm; codecs=\"opus\"","bitrate":130,"contentLength":"7","url":"best"},
+        {"mimeType":"audio/webm; codecs=\"opus\"","bitrate":140,"contentLength":"8","url":"dub","audioTrack":{"audioIsDefault":false}}]}}"#)?
+    assert best_opus(formats) == Option.Some(Audio { url: "best", bytes: 7 })
+}

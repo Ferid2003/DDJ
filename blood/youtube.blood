@@ -1,0 +1,259 @@
+/// YouTube without yt-dlp: search, Mixes, single videos, and the audio stream of a video.
+/// It talks to the JSON API that YouTube's own pages and apps use.
+namespace ddj
+
+priv const API: str = "https://www.youtube.com/youtubei/v1/"
+priv const WEB: str = "\"clientName\":\"WEB\",\"clientVersion\":\"2.20260708.00.00\""
+// The one client whose stream URLs need neither YouTube's JavaScript nor a token; yt-dlp uses it too when it has
+// no JavaScript runtime. When playback breaks for every song, compare these with yt-dlp's `visionos` client.
+priv const VISIONOS: str = "\"clientName\":\"VISIONOS\",\"clientVersion\":\"1.02\",\"deviceMake\":\"Apple\",\"deviceModel\":\"RealityDevice17,1\",\"osName\":\"visionOS\",\"osVersion\":\"26.5.23O471\",\"userAgent\":\"Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15\""
+priv const SAFARI: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+
+/// Where a video's audio is, and how long the file is.
+/// ponytail: the URL works for about 6 h, so one looked up before a longer track would fail to play.
+@derive(Eq, Show)
+pub struct Audio { url: str, bytes: u64 }
+
+/// Who YouTube takes us for: the id and cookies it gave us with a video's page.
+priv struct Guest { visitor: str = "", cookies: str = "" }
+
+/// Opens a video's page as a browser would. Without this YouTube asks most callers to "confirm you're not a bot".
+/// ponytail: 1.3 MB per song. Keep the guest for an hour if that ever matters.
+priv fn visit(id: str) -> Guest needs { http.Client, Log } {
+    // SOCS answers the cookie notice, which otherwise takes the page's place in Europe.
+    let g = Guest { cookies: "SOCS=CAI; PREF=hl=en&tz=UTC" }
+    try {
+        let r = send(.Get, "https://www.youtube.com/watch?v=$id&bpctr=9999999999&has_verified=1", [("User-Agent", SAFARI), ("Cookie", g.cookies.clone())], "", 20_000)?
+        for line in r.headers.get_all("set-cookie") { g.cookies.push("; ${line.split(";")[0]}") }
+        g.visitor = visitor_of(std.bytes.to_str(r.body) ?? "")
+        if g.visitor == "" { warn("youtube $id: no visitor id, status ${r.status}") }
+    } catch { NoAnswer { why } => warn("youtube $id: $why") }
+    g
+}
+
+priv fn visitor_of(page: str) -> str {
+    let parts: Vec<str> = page.split("\"VISITOR_DATA\":\"")
+    if parts.len() < 2 { "" } else { parts[1].split("\"")[0].clone() }
+}
+
+test "the visitor id is read from a video's page" {
+    assert visitor_of("ytcfg.set({\"A\":1,\"VISITOR_DATA\":\"CgtB%3D%3D\",\"B\":2}); {\"VISITOR_DATA\":\"x\"}") == "CgtB%3D%3D"
+    assert visitor_of("<html>consent</html>") == ""
+}
+
+priv fn call(endpoint: str, client: str, args: str, guest: Guest) -> Option<std.json.Value> needs { http.Client, Log } {
+    let web: bool = client == WEB
+    let body: str = "{\"context\":{\"client\":{$client,\"hl\":\"en\",\"timeZone\":\"UTC\",\"utcOffsetMinutes\":0}},$args}"
+    let headers: Vec<(str, str)> = [
+        ("Origin", "https://www.youtube.com"),
+        ("X-YouTube-Client-Name", if web { "1" } else { "101" }),
+        ("X-YouTube-Client-Version", if web { "2.20260708.00.00" } else { "1.02" }),
+        ("User-Agent", SAFARI),
+    ]
+    if guest.visitor != "" { headers.push(("X-Goog-Visitor-Id", guest.visitor.clone())) }
+    if guest.cookies != "" { headers.push(("Cookie", guest.cookies.clone())) }
+    try {
+        let r = send(.Post, "$API$endpoint?prettyPrint=false", headers, body, 20_000)?
+        if r.status != 200 {
+            warn("youtube $endpoint: status ${r.status}")
+            return .None
+        }
+        .Some(std.json.Value.parse_bytes(r.body)?)
+    } catch {
+        std.json.Bad { .. } => { warn("youtube $endpoint: bad answer"); .None }
+        NoAnswer { why } => { warn("youtube $endpoint: $why"); .None }
+    }
+}
+
+/// Walks down object keys and list places: `dig(v, "a.0.b")`.
+pub fn dig(v: view std.json.Value, path: str) -> Option<view std.json.Value> {
+    let at: view std.json.Value = v
+    for key in path.split(".") {
+        let next: Option<view std.json.Value> = if at.is_array() { at.at_view(std.text.parse_u64(key) ?? 0) } else { at.get_view(key) }
+        let .Some(x) = next else { return .None }
+        at = x
+    }
+    .Some(at)
+}
+
+pub fn text(v: view std.json.Value, path: str) -> str {
+    if dig(v, path) is .Some(x) && x.as_str() is .Some(s) { s } else { "" }
+}
+
+/// "3:35" or "1:02:03" in seconds.
+priv fn seconds(s: str) -> Option<u64> {
+    if s == "" { return .None }
+    let n: u64 = 0
+    for part in s.split(":") {
+        let .Some(x) = (try std.text.parse_u64(part)).ok() else { return .None }
+        n = n * 60 + x
+    }
+    .Some(n)
+}
+
+/// Every video listed anywhere in an answer, in order. The two renderers are search's and playlists'.
+priv fn videos(v: view std.json.Value, mut out: Vec<Track>) {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let x: view std.json.Value = values.get(i)
+                if keys.get(i) == "videoRenderer" || keys.get(i) == "playlistPanelVideoRenderer" {
+                    let title: str = text(x, "title.runs.0.text")
+                    if title == "" { title = text(x, "title.simpleText") }
+                    let id: str = text(x, "videoId")
+                    if id != "" { out.push(track(id, title, text(x, "longBylineText.runs.0.text"), seconds(text(x, "lengthText.simpleText")))) }
+                } else {
+                    videos(x, mut out)
+                }
+            }
+        }
+        .List { items } => { for i in 0..items.len() { videos(items.get(i), mut out) } }
+        _ => ()
+    }
+}
+
+/// The token that asks for a search's next page, or "".
+priv fn more(v: view std.json.Value) -> str {
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                let s: str = if keys.get(i) == "continuationItemRenderer" {
+                    text(values.get(i), "continuationEndpoint.continuationCommand.token")
+                } else {
+                    more(values.get(i))
+                }
+                if s != "" { return s }
+            }
+            ""
+        }
+        .List { items } => {
+            for i in 0..items.len() {
+                let s: str = more(items.get(i))
+                if s != "" { return s }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+/// The first `n` videos of a YouTube search. A page has about 20.
+pub fn search(query: str, n: u64) -> Vec<Track> needs { http.Client, Log } {
+    let out: Vec<Track> = []
+    // The parameter keeps channels, playlists and Shorts shelves out of the results, as yt-dlp's search does.
+    let args: str = "\"query\":${std.json.encode(query)},\"params\":\"EgIQAfABAQ==\""
+    while out.len() < n {
+        let .Some(v) = call("search", WEB, args, Guest {}) else { break }
+        let before: u64 = out.len()
+        videos(v, mut out)
+        let token: str = more(v)
+        if token == "" || out.len() == before { break }
+        args = "\"continuation\":${std.json.encode(token)}"
+    }
+    out.truncate(n)
+    out
+}
+
+/// The 24 songs that follow the video in its YouTube Mix.
+pub fn mix_of(id: str) -> Vec<Track> needs { http.Client, Log } {
+    let out: Vec<Track> = []
+    if call("next", WEB, "\"videoId\":${std.json.encode(id)},\"playlistId\":${std.json.encode("RD$id")}", Guest {}) is .Some(v) { videos(v, mut out) }
+    out.retain { t => t.id != id }
+    out.truncate(24)
+    out
+}
+
+/// What a YouTube link points at.
+@derive(Eq, Show)
+pub enum Link { Video(str), Playlist(str), Other }
+
+priv fn is_id(s: str) -> bool {
+    if s.len() == 0 || s.len() > 100 { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+pub fn read_link(link: str) -> Link {
+    let u: std.url.Url = try { std.url.parse(link.trim())? } catch { _ => return .Other }
+    let host: str = u.host.lower()
+    let path: str = u.path.clone()
+    let bare: str = host.strip_prefix("www.") ?? (host.strip_prefix("m.") ?? (host.strip_prefix("music.") ?? host))
+    let query: str = u.query ?? ""
+    let parts: Vec<str> = path.split("/")
+    let first: str = if parts.len() > 1 { parts[1].clone() } else { "" }
+    let id: str = if bare == "youtu.be" {
+        first
+    } else if bare == "youtube.com" || bare == "youtube-nocookie.com" {
+        if (first == "shorts" || first == "live" || first == "embed" || first == "v") && parts.len() > 2 {
+            parts[2].clone()
+        } else {
+            std.url.query_param(query, "v") ?? ""
+        }
+    } else {
+        return .Other
+    }
+    if id.len() == 11 && is_id(id) { return .Video(id) }
+    let list: str = std.url.query_param(query, "list") ?? ""
+    if is_id(list) { .Playlist(list) } else { .Other }
+}
+
+/// The video a link points at, or the first one of a playlist.
+pub fn open_link(link: str) -> Option<Track> needs { http.Client, Log } {
+    match read_link(link) {
+        .Video(id) => {
+            let .Some(v) = player(id) else { return .None }
+            let secs: Option<u64> = (try std.text.parse_u64(text(v, "videoDetails.lengthSeconds"))).ok()
+            .Some(track(id, text(v, "videoDetails.title"), text(v, "videoDetails.author"), secs))
+        }
+        .Playlist(id) => {
+            let out: Vec<Track> = []
+            if call("next", WEB, "\"playlistId\":${std.json.encode(id)}", Guest {}) is .Some(v) { videos(v, mut out) }
+            if out.len() > 0 { .Some(out[0].clone()) } else { .None }
+        }
+        .Other => {
+            info("not a YouTube video or playlist link")
+            .None
+        }
+    }
+}
+
+/// A playable video's details and streams. YouTube's reason is logged when it refuses.
+priv fn player(id: str) -> Option<std.json.Value> needs { http.Client, Log } {
+    let .Some(v) = call("player", VISIONOS, "\"videoId\":${std.json.encode(id)},\"playbackContext\":{\"contentPlaybackContext\":{\"html5Preference\":\"HTML5_PREF_WANTS\"}},\"contentCheckOk\":true,\"racyCheckOk\":true", visit(id)) else { return .None }
+    let status: str = text(v, "playabilityStatus.status")
+    if status != "OK" {
+        warn("youtube $id: $status ${text(v, "playabilityStatus.reason")}")
+        return .None
+    }
+    .Some(v)
+}
+
+/// The best Opus stream of a video.
+pub fn audio(id: str) -> Option<Audio> needs { http.Client, Log } {
+    let .Some(v) = player(id) else { return .None }
+    let found: Option<Audio> = best_opus(v)
+    if found is .None { warn("youtube $id: no Opus audio") }
+    found
+}
+
+priv fn best_opus(v: view std.json.Value) -> Option<Audio> {
+    let best: Option<Audio> = .None
+    let top: u64 = 0
+    let .Some(all) = dig(v, "streamingData.adaptiveFormats") else { return .None }
+    for i in 0..all.len() {
+        let .Some(f) = all.at_view(i) else { continue }
+        // A dubbed video lists every language: keep the original one.
+        let dub: bool = dig(f, "audioTrack") is .Some(a) && !(dig(a, "audioIsDefault") is .Some(b) && b.as_bool() == Option.Some(true))
+        let rate: u64 = if dig(f, "bitrate") is .Some(b) { b.as_u64() ?? 0 } else { 0 }
+        let bytes: u64 = std.text.parse_u64(text(f, "contentLength")) ?? 0
+        let url: str = text(f, "url")
+        if text(f, "mimeType").starts_with("audio/webm; codecs=\"opus\"") && url != "" && bytes > 0 && !dub && rate > top {
+            top = rate
+            best = .Some(Audio { url, bytes })
+        }
+    }
+    best
+}

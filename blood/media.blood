@@ -1,0 +1,73 @@
+/// DAVE's media encryption: what one sender does to its own Opus frames.
+namespace ddj.media
+
+priv const SILENCE: [u8; 3] = b"\xF8\xFF\xFE"
+
+/// Our sending key. It moves on by itself: a new key every 2^24 frames.
+pub struct Sender {
+    /// The ratchet's secret for the generation after `key`.
+    next: Vec<u8>
+    key: Vec<u8>
+    generation: u32
+    nonce: u32
+}
+
+/// The key for `user`'s frames in the group's current epoch.
+pub fn Sender.new(g: ddj.mls.Group, user: u64) -> Sender fails { ddj.mls.Bad } {
+    let who = std.bytes.Bytes.new()
+    who.push_u64_le(user)
+    Sender.from_base(g.secret_for("Discord Secure Frames v0", who.view_of(), 16)?)?
+}
+
+pub fn Sender.from_base(base: [u8]) -> Sender fails { ddj.mls.Bad } {
+    let s = Sender { next: base.to_vec(), key: [], generation: 0, nonce: 0 }
+    s.turn()?
+    s
+}
+
+/// Takes the key of `generation` out of `next`, and moves `next` on.
+priv fn Sender.turn(mut s: Sender) fails { ddj.mls.Bad } {
+    let g = std.bytes.Bytes.new()
+    g.push_u32_be(s.generation)
+    s.key = ddj.mls.expand(s.next, "key", g.view_of(), 16)?
+    s.next = ddj.mls.expand(s.next, "secret", g.view_of(), 32)?
+}
+
+/// Encrypts one Opus frame. Silence is sent as it is.
+pub fn Sender.seal(mut s: Sender, frame: [u8]) -> Vec<u8> fails { ddj.mls.Bad } {
+    if std.bytes.eq(frame, SILENCE) { return frame.to_vec() }
+    s.nonce += 1
+    while s.generation < s.nonce >> 24 {
+        s.generation += 1
+        s.turn()?
+    }
+    let nonce = std.bytes.Bytes.new()
+    nonce.push_u64_be(0)
+    nonce.push_u32_le(s.nonce)
+    let out = std.bytes.Bytes.with_capacity(frame.len() + 32)
+    try {
+        std.crypto.aes_gcm_seal(s.key, nonce.view_of(), [], frame, mut out)?
+    } catch { _ => fail ddj.mls.Bad { why: "frame encryption failed" } }
+    // DAVE keeps the first 8 bytes of the tag.
+    out.truncate(frame.len() + 8)
+    let n: u32 = s.nonce
+    let size: u8 = 12
+    while n >= 128 {
+        out.push_byte((n & 127).to_u8() | 128)
+        n >>= 7
+        size += 1
+    }
+    out.push_byte(n.to_u8())
+    out.push_byte(size)
+    out.push_u16_be(0xFAFA)
+    out.into_vec()
+}
+
+test "the key ratchet matches davey's test vector" {
+    let s = Sender.from_base([206, 221, 97, 177, 184, 161, 202, 105, 4, 101, 84, 40, 44, 247, 11, 123])?
+    assert s.key == [117, 48, 249, 169, 148, 94, 45, 46, 6, 208, 101, 31, 123, 42, 134, 75]
+    assert s.seal(SILENCE)? == [0xF8, 0xFF, 0xFE]
+    let sealed = s.seal([1, 2, 3])?
+    assert sealed.len() == 3 + 8 + 1 + 1 + 2
+    assert sealed[11] == 1 && sealed[12] == 12
+}

@@ -65,6 +65,32 @@ Needs `yt-dlp` and `deno` on `PATH`, plus `cmake` or a system libopus to build.
 cargo run --release
 ```
 
+## Blood version
+
+[`blood/`](blood/) holds a second version of the bot, written only in [Blood](https://github.com/anomalyco/blood),
+without yt-dlp, deno or libopus. It is an experiment, and the Rust bot above is the one to use.
+
+**It is not a 1:1 copy.** It follows the Rust bot as of commit `f2d970b`, so it lacks what came later, such as
+autoplay in English only and `/autoplay` starting a song by itself. It plays only YouTube links, and its TLS library is
+unaudited. [`blood/README.md`](blood/README.md) lists the differences.
+
+| | Rust (`f2d970b`) | Blood |
+| --- | --- | --- |
+| Docker image | 293 MB | 47 MB |
+| Idle: memory | 10.4 MB | 7.4 MB |
+| Idle: CPU, of one core | 0.04% | 1.2% |
+| Playing: memory | 16 MB | 23.5 MB |
+| Playing: CPU, of one core | 0.9% | 1.8% |
+| Starting a song: peak memory | 393 MB | 21.5 MB |
+| Starting a song: CPU time | 6.2 s | 0.4 s |
+
+**These numbers are a rough indication, not proof. There are not enough tests to back them up:**
+
+- Each bot was measured once, with one song: about 20 s idle and 45 s playing, on an x86-64 PC and not a Raspberry Pi.
+- Small test programs drove each bot's player. They are not in this repository, so the numbers can't be reproduced from it.
+- The Rust side is an older commit. Its song start and Docker image have changed since, so those rows may no longer hold.
+- It ran the PC's own yt-dlp and deno, not the ones in the image. Both count towards its memory and CPU time.
+
 ## Tests
 
 ```sh

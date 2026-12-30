@@ -1,0 +1,461 @@
+/// A voice call: Discord's voice WebSocket, the UDP audio and both layers of encryption.
+/// https://docs.discord.com/developers/topics/voice-connections and https://daveprotocol.com
+namespace ddj
+
+priv const MS: u64 = 1_000_000
+priv const MODE: str = "aead_xchacha20_poly1305_rtpsize"
+
+/// Why a call could not start or went away.
+@derive(Show)
+pub enum CallError {
+    /// Worth another try.
+    Lost { why: str }
+    /// Discord ended it: kicked, moved, the channel deleted.
+    Ended { code: u16 }
+}
+
+/// Where to connect, as the main gateway told us.
+pub struct CallInfo { guild: u64, channel: u64, me: u64, session: str, token: str, endpoint: str }
+
+/// A group change Discord has announced: from `id` on, frames are encrypted with `sender`, or not at all.
+priv struct Change { id: u64, version: u64, sender: Option<ddj.media.Sender> }
+
+/// The end-to-end side of a call.
+pub struct Dave {
+    version: u64 = 0
+    session: Option<ddj.mls.Session> = Option.None
+    sender: Option<ddj.media.Sender> = Option.None
+    changes: Vec<Change> = []
+    /// Everyone else Discord says is in the call.
+    users: Vec<u64> = []
+}
+
+pub linear struct Call {
+    ws: http.WsConn
+    udp: std.os.Fd
+    info: CallInfo
+    dave: Dave
+    key: [u8; 32]
+    ssrc: u32
+    sequence: u16
+    timestamp: u32
+    counter: u32
+    beat_every: u64
+    beat_at: u64
+    unanswered: u64
+    alive_at: u64
+    speaking: bool
+}
+
+priv fn lost(why: str) -> CallError { CallError.Lost { why: why.clone() } }
+
+priv fn ws_send(mut ws: http.WsConn, op: u64, data: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { CallError } {
+    try { ws.send_text("{\"op\":$op,\"d\":$data}", std.sys.Clock.now() + 5000 * MS)? } catch { e => fail lost("$e") }
+}
+
+priv fn ws_bytes(mut ws: http.WsConn, op: u8, data: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { CallError } {
+    let w = std.bytes.Bytes.new()
+    w.push_byte(op)
+    w.push_bytes(data)
+    try { ws.send_binary(w.view_of(), std.sys.Clock.now() + 5000 * MS)? } catch { e => fail lost("$e") }
+}
+
+/// The next message before `by`, or None at that time.
+priv fn ws_next(mut ws: http.WsConn, by: u64) -> Option<http.WsMessage> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { CallError } {
+    while true {
+        let heard: Heard = try { hear(mut ws, by)? } catch { e => fail lost("$e") }
+        match heard {
+            .Quiet => return .None
+            .Gone => fail lost("connection closed")
+            .Event(e) => match e {
+                .Message(m) => return .Some(m.clone())
+                .Closed(c) => match c {
+                    .Clean(s) => match s {
+                        .Status { code, reason } => {
+                            // 4014 disconnected, 4021 rate limited, 4022 call terminated, 4017 and others: not ours to retry.
+                            if code == 4014 || code == 4021 || code == 4022 { fail CallError.Ended { code } }
+                            fail lost("closed with $code $reason")
+                        }
+                        .NoStatus => fail lost("closed")
+                    }
+                    .Abnormal => fail lost("connection dropped")
+                }
+                _ => ()
+            }
+        }
+    }
+    .None
+}
+
+/// Waits up to ten seconds for a JSON message with `op`, handling the others on the way.
+priv fn await_op(mut ws: http.WsConn, mut dave: Dave, info: CallInfo, op: u64) -> std.json.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Log } fails { CallError }
+{
+    let by: u64 = std.sys.Clock.now() + 10_000 * MS
+    while ws_next(mut ws, by)? is .Some(m) {
+        match m {
+            .Text(s) => {
+                let v: std.json.Value = std.json.Value.parse(s) ?? { continue }
+                if number(v, "op") == op {
+                    if dig(v, "d") is .Some(d) { return d.to_owned() }
+                }
+                dave.on_json(mut ws, info, v)?
+            }
+            .Binary(b) => dave.on_binary(mut ws, info, b)?
+        }
+    }
+    fail lost("no answer from the voice server")
+}
+
+pub fn number(v: view std.json.Value, path: str) -> u64 {
+    let .Some(x) = dig(v, path) else { return 0 }
+    if x.as_u64() is .Some(n) { return n }
+    if x.as_f64() is .Some(f) && f >= 0.0 && f < 1.0e15 { return f.to_u64() }
+    // Discord writes ids as text.
+    if x.as_str() is .Some(s) { std.text.parse_u64(s) ?? 0 } else { 0 }
+}
+
+pub fn Call.open(info: CallInfo) -> Call
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, Log } fails { CallError }
+{
+    let ws: http.WsConn = try { http.WsConn.connect("wss://${info.endpoint}/?v=4", [], .None, http.WsDialConfig {})? } catch { e => fail lost("$e") }
+    errdefer ws.abort()
+    let dave = Dave {}
+    ws_send(mut ws, 0, "{\"server_id\":\"${info.guild}\",\"user_id\":\"${info.me}\",\"session_id\":${std.json.encode(info.session)},\"token\":${std.json.encode(info.token)},\"max_dave_protocol_version\":1}")?
+    // Hello and Ready may come in either order.
+    let beat: u64 = 0
+    let ready: std.json.Value = std.json.Value.Null
+    let by: u64 = std.sys.Clock.now() + 10_000 * MS
+    while beat == 0 || ready.is_null() {
+        let .Some(m) = ws_next(mut ws, by)? else { fail lost("no answer from the voice server") }
+        if m is .Text(s) {
+            let v: std.json.Value = std.json.Value.parse(s) ?? { continue }
+            match number(v, "op") {
+                8 => { beat = number(v, "d.heartbeat_interval") }
+                2 => { if dig(v, "d") is .Some(d) { ready = d.to_owned() } }
+                _ => dave.on_json(mut ws, info, v)?
+            }
+        }
+    }
+    let ssrc: u32 = number(ready, "ssrc").to_u32()
+    let server: std.sys.SocketAddr = try {
+        std.sys.SocketAddr.parse_ip(text(ready, "ip"), number(ready, "port").to_u16())?
+    } catch { _ => fail lost("bad voice server address") }
+    let udp: std.os.Fd = try { std.sys.dial_udp(server)? } catch { e => fail lost("$e") }
+    errdefer std.sys.Net.close_quiet(move udp)
+    let (address, port) = discover(udp, ssrc)?
+    ws_send(mut ws, 1, "{\"protocol\":\"udp\",\"data\":{\"address\":${std.json.encode(address)},\"port\":$port,\"mode\":\"$MODE\"}}")?
+    let session: std.json.Value = await_op(mut ws, mut dave, info, 4)?
+    if text(session, "mode") != MODE { fail lost("the voice server chose another encryption") }
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32u64 { key[i] = (number(session, "secret_key.$i") & 255).to_u8() }
+    dave.version = number(session, "dave_protocol_version")
+    if dave.version > 0 { dave.restart(mut ws, info)? }
+    let now: u64 = std.sys.Clock.now()
+    let seed: Vec<u8> = std.sys.Random.bytes(6) ?? [0, 0, 0, 0, 0, 0]
+    Call {
+        ws: move ws, udp: move udp, info: info.clone(), dave, key, ssrc,
+        sequence: (seed[0].to_u16() << 8) | seed[1].to_u16(),
+        timestamp: (seed[2].to_u32() << 24) | (seed[3].to_u32() << 16) | (seed[4].to_u32() << 8) | seed[5].to_u32(),
+        counter: 0, beat_every: beat * MS, beat_at: now + beat * MS, unanswered: 0, alive_at: now, speaking: false,
+    }
+}
+
+/// Picks a call up again on a new WebSocket. A new login would not do: Discord then takes us out of the channel.
+/// The UDP side, the keys and the end-to-end group carry on as they are.
+pub fn Call.resume(mut c: Call)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls, Log } fails { CallError }
+{
+    let info: CallInfo = c.info.clone()
+    let fresh: http.WsConn = try { http.WsConn.connect("wss://${info.endpoint}/?v=4", [], .None, http.WsDialConfig {})? } catch { e => fail lost("$e") }
+    let old: http.WsConn = std.mem.replace(mut c.ws, move fresh)
+    old.abort()
+    ws_send(mut c.ws, 7, "{\"server_id\":\"${info.guild}\",\"session_id\":${std.json.encode(info.session)},\"token\":${std.json.encode(info.token)}}")?
+    let _ = await_op(mut c.ws, mut c.dave, info, 9)?
+    c.beat_at = std.sys.Clock.now()
+    c.unanswered = 0
+    c.speaking = false
+}
+
+/// Asks the voice server which address our packets come from.
+priv fn discover(udp: std.os.Fd, ssrc: u32) -> (str, u64) needs { std.sys.Net, std.sys.Clock } fails { CallError } {
+    let ask = std.bytes.Bytes.new()
+    ask.push_u16_be(1)
+    ask.push_u16_be(70)
+    ask.push_u32_be(ssrc)
+    for _ in 0..66u64 { ask.push_byte(0) }
+    // UDP may lose a packet: ask up to five times.
+    for _ in 0..5u64 {
+        try { std.sys.Net.send(udp, ask.view_of())? } catch { e => fail lost("$e") }
+        if !readable_within(udp, 1000 * MS) { continue }
+        let got = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_from(udp, mut got, 2048) ?? { continue }
+        let d: [u8] = got.view_of()
+        if d.len() < 74 || d[0] != 0 || d[1] != 2 { continue }
+        let end: u64 = 8
+        while end < 72 && d[end] != 0 { end += 1 }
+        let address: str = std.bytes.to_str(d[8..end]) ?? { continue }
+        return (address, (d[72].to_u64() << 8) | d[73].to_u64())
+    }
+    fail lost("no answer to IP discovery")
+}
+
+priv fn readable_within(fd: std.os.Fd, ns: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let by: u64 = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < by {
+        if (std.sys.Net.readable(fd) ?? 0) > 0 { return true }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+/// Without `leave`, drops the connection with no goodbye: Discord takes a goodbye as leaving the channel.
+pub fn Call.close(move c: Call, leave: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let Call { ws, udp, .. } = move c
+    if leave { ws.close(http.WsClose.normal(), 1000) } else { ws.abort() }
+    std.sys.Net.close_quiet(move udp)
+}
+
+/// Whether what we send now can be heard: false while others wait for our end-to-end key.
+pub fn Call.heard(c: Call) -> bool { c.dave.version == 0 || c.dave.sender is .Some(_) || c.dave.users.len() == 0 }
+
+/// Handles the voice server's messages until `by`, and keeps the connection alive.
+pub fn Call.wait(mut c: Call, by: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Log } fails { CallError } {
+    let now: u64 = std.sys.Clock.now()
+    if now >= c.beat_at {
+        if c.unanswered >= 2 { fail lost("the voice server stopped answering") }
+        c.unanswered += 1
+        c.beat_at = now + c.beat_every
+        ws_send(mut c.ws, 3, "${now / MS}")?
+    }
+    if now >= c.alive_at {
+        c.alive_at = now + 5000 * MS
+        let w = std.bytes.Bytes.new()
+        w.push_u32_be(c.ssrc)
+        let _ = try { std.sys.Net.send(c.udp, w.view_of())? }
+    }
+    while ws_next(mut c.ws, by)? is .Some(m) {
+        match m {
+            .Text(s) => {
+                let v: std.json.Value = std.json.Value.parse(s) ?? { continue }
+                if number(v, "op") == 6 { c.unanswered = 0 } else { c.dave.on_json(mut c.ws, c.info, v)? }
+            }
+            .Binary(b) => c.dave.on_binary(mut c.ws, c.info, b)?
+        }
+    }
+}
+
+/// Sends one Opus packet that lasts `samples`.
+pub fn Call.send(mut c: Call, frame: [u8], samples: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Log } fails { CallError } {
+    if !c.speaking {
+        c.speaking = true
+        ws_send(mut c.ws, 5, "{\"speaking\":1,\"delay\":0,\"ssrc\":${c.ssrc}}")?
+    }
+    let sealed: Vec<u8> = try { c.dave.seal(frame)? } catch { ddj.mls.Bad { why } => {
+        warn("voice: $why")
+        return
+    } }
+    let packet: Vec<u8> = seal_rtp(c.key, c.sequence, c.timestamp, c.ssrc, c.counter, sealed)
+    c.sequence = c.sequence.wrapping_add(1)
+    c.timestamp = c.timestamp.wrapping_add(samples.to_u32())
+    c.counter = c.counter.wrapping_add(1)
+    // A full socket buffer drops one packet, as the network could.
+    let _ = try { std.sys.Net.send(c.udp, packet)? }
+}
+
+/// An RTP packet: header, encrypted Opus and tag, and the counter that makes the nonce.
+priv fn seal_rtp(key: [u8; 32], sequence: u16, timestamp: u32, ssrc: u32, counter: u32, opus: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(opus.len() + 32)
+    out.push_u16_be(0x8078)
+    out.push_u16_be(sequence)
+    out.push_u32_be(timestamp)
+    out.push_u32_be(ssrc)
+    let head: Vec<u8> = out.view_of().to_vec()
+    let nonce = std.bytes.Bytes.new()
+    nonce.push_u32_be(counter)
+    for _ in 0..20u64 { nonce.push_byte(0) }
+    xchacha_seal(key, nonce.view_of(), head, opus, mut out)
+    out.push_u32_be(counter)
+    out.into_vec()
+}
+
+priv fn word(d: [u8], i: u64) -> u32 {
+    d[i].to_u32() | (d[i + 1].to_u32() << 8) | (d[i + 2].to_u32() << 16) | (d[i + 3].to_u32() << 24)
+}
+
+/// XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha-03): HChaCha20 turns the first 16 nonce bytes into a new key.
+priv fn xchacha_seal(key: [u8; 32], nonce: [u8], aad: [u8], plain: [u8], mut out: std.bytes.Bytes) {
+    // HChaCha20 is the ChaCha20 block without its last step, so take that step back: subtract the first state.
+    let mid: [u8; 12] = [0; 12]
+    for i in 0..12u64 { mid[i] = nonce[4 + i] }
+    let block: [u8; 64] = [0; 64]
+    std.crypto.chacha20_block(key, word(nonce, 0), mid, mut block)
+    let start: [u32; 8] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574, word(nonce, 0), word(nonce, 4), word(nonce, 8), word(nonce, 12)]
+    let inner: [u8; 32] = [0; 32]
+    for i in 0..8u64 {
+        let x: u32 = word(block, if i < 4 { i * 4 } else { 32 + i * 4 }).wrapping_sub(start[i])
+        for b in 0..4u64 { inner[i * 4 + b] = ((x >> (b * 8).to_u32()) & 255).to_u8() }
+    }
+    let last: [u8; 12] = [0; 12]
+    for i in 0..8u64 { last[4 + i] = nonce[16 + i] }
+    // Fails only for messages of 256 GB.
+    let _ = try { std.crypto.chacha20_poly1305_seal(inner, last, aad, plain, mut out)? }
+}
+
+/// Stops speaking: five frames of silence keep the listeners' decoders from guessing on.
+pub fn Call.hush(mut c: Call) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Log } fails { CallError } {
+    if !c.speaking { return }
+    for _ in 0..5u64 { c.send(b"\xF8\xFF\xFE", 960)? }
+    c.speaking = false
+    ws_send(mut c.ws, 5, "{\"speaking\":0,\"delay\":0,\"ssrc\":${c.ssrc}}")?
+}
+
+// DAVE: end-to-end encryption.
+
+priv fn Dave.seal(mut e: Dave, frame: [u8]) -> Vec<u8> fails { ddj.mls.Bad } {
+    match move std.mem.replace(mut e.sender, .None) {
+        .None => frame.to_vec()
+        .Some(s) => {
+            let out: Result<Vec<u8>, ddj.mls.Bad> = try s.seal(frame)
+            // Put back even after a failure: without it the next frame would go out unencrypted.
+            e.sender = .Some(s)
+            out?
+        }
+    }
+}
+
+/// A new identity and key package: at the start, for a new group, and after a commit we could not follow.
+priv fn Dave.restart(mut e: Dave, mut ws: http.WsConn, info: CallInfo)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Log } fails { CallError }
+{
+    try {
+        let s: ddj.mls.Session = ddj.mls.Session.new(info.me, info.channel)?
+        if e.session is .Some(old) && old.external.len() > 0 { s.set_external(old.external)? }
+        let package: Vec<u8> = s.key_package()?
+        e.session = .Some(s)
+        ws_bytes(mut ws, 26, package)?
+    } catch {
+        ddj.mls.Bad { why } => warn("DAVE: no new session: $why")
+        _ => ?
+    }
+}
+
+/// From now on, or from Discord's go-ahead for `id`, encrypt for the group we are in.
+priv fn Dave.entered(mut e: Dave, mut ws: http.WsConn, info: CallInfo, id: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { CallError, ddj.mls.Bad }
+{
+    let .Some(s) = e.session else { return }
+    let .Some(g) = s.group else { return }
+    let sender: ddj.media.Sender = ddj.media.Sender.new(g, info.me)?
+    e.changes.push(Change { id, version: 1, sender: .Some(sender) })
+    if id == 0 { e.execute(0) } else { ws_send(mut ws, 23, "{\"transition_id\":$id}")? }
+}
+
+priv fn Dave.execute(mut e: Dave, id: u64) {
+    let i: u64 = e.changes.find_index { c => c.id == id } ?? { return }
+    let c: Change = e.changes[i].clone()
+    // Changes announced before this one can no longer happen.
+    for _ in 0..i + 1 { let _ = try e.changes.remove(0) }
+    e.version = c.version
+    e.sender = c.sender
+}
+
+priv fn Dave.on_json(mut e: Dave, mut ws: http.WsConn, info: CallInfo, v: std.json.Value)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Log } fails { CallError }
+{
+    let id: u64 = number(v, "d.transition_id")
+    match number(v, "op") {
+        11 => {
+            if dig(v, "d.user_ids") is .Some(ids) {
+                for i in 0..ids.len() {
+                    let user: u64 = number(ids, "$i")
+                    if user != info.me && !e.users.contains(user) { e.users.push(user) }
+                }
+            }
+        }
+        13 => {
+            let user: u64 = number(v, "d.user_id")
+            e.users.retain { u => u != user }
+        }
+        21 => {
+            let version: u64 = number(v, "d.protocol_version")
+            // An upgrade's key arrives with its commit; a downgrade needs only our word.
+            if version == 0 {
+                e.changes.push(Change { id, version: 0, sender: .None })
+                if id == 0 { e.execute(0) } else { ws_send(mut ws, 23, "{\"transition_id\":$id}")? }
+            }
+        }
+        22 => e.execute(id)
+        24 => {
+            if number(v, "d.epoch") == 1 {
+                e.version = number(v, "d.protocol_version")
+                if e.version > 0 { e.restart(mut ws, info)? }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn Dave.on_binary(mut e: Dave, mut ws: http.WsConn, info: CallInfo, d: [u8])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls, Log } fails { CallError }
+{
+    if d.len() < 3 { return }
+    let s: ddj.mls.Session = match move std.mem.replace(mut e.session, .None) { .Some(x) => x, .None => return }
+    let id: u64 = (d[1].to_u64() << 8) | d[2].to_u64()
+    let op: u8 = d[0]
+    let reply: Option<ddj.mls.Commit> = .None
+    let bad: str = ""
+    try {
+        match op {
+            25 => s.set_external(d[1..d.len()])?
+            27 => {
+                let users: Vec<u64> = e.users.clone()
+                users.push(info.me)
+                reply = s.on_proposals(d[1] == 1, d[2..d.len()], users)?
+            }
+            29 => s.on_commit(d[3..d.len()])?
+            30 => s.on_welcome(d[3..d.len()])?
+            _ => ()
+        }
+    } catch { ddj.mls.Bad { why } => { bad = why.clone() } }
+    e.session = .Some(s)
+    let group: bool = op == 29 || op == 30
+    if bad == "" && group {
+        try { e.entered(mut ws, info, id)? } catch {
+            ddj.mls.Bad { why } => { bad = why.clone() }
+            _ => ?
+        }
+        debug("DAVE: in the group from transition $id")
+    }
+    if reply is .Some(c) {
+        let both: Vec<u8> = c.commit.clone()
+        both.append_copy(c.welcome)
+        ws_bytes(mut ws, 28, both)?
+    }
+    if bad != "" {
+        warn("DAVE: message $op: $bad")
+        if group {
+            ws_send(mut ws, 31, "{\"transition_id\":$id}")?
+            e.restart(mut ws, info)?
+        }
+    }
+}
+
+test "XChaCha20-Poly1305 matches the draft's test vector" {
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32u64 { key[i] = (0x80 + i).to_u8() }
+    let nonce: Vec<u8> = std.enc.hex_decode_vec("404142434445464748494a4b4c4d4e4f5051525354555657")?
+    let aad: Vec<u8> = std.enc.hex_decode_vec("50515253c0c1c2c3c4c5c6c7")?
+    let out = std.bytes.Bytes.new()
+    xchacha_seal(key, nonce, aad, b"Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.", mut out)
+    let hex: str = std.enc.hex_str(out.view_of())
+    assert hex.starts_with("bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb")
+    assert hex.ends_with("c0875924c1c7987947deafd8780acf49")
+}
+
+test "an RTP packet is what the Rust chacha20poly1305 crate makes the way songbird calls it" {
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32u64 { key[i] = i.to_u8() }
+    let packet: Vec<u8> = seal_rtp(key, 0xfffe, 0x01020304, 0xa1b2c3d4, 0x00010203, b"\xF8\xFF\xFE")
+    assert std.enc.hex_str(packet) == "8078fffe01020304a1b2c3d4eb27360d501ff0e7d539c4c07b1a12489670ca00010203"
+}
